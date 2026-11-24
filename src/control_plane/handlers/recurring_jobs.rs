@@ -3,17 +3,13 @@ use axum::{
     http::StatusCode,
     response::{Html, Response},
 };
-use sea_orm::{ConnectionTrait, Statement, Value};
+use sea_orm::{ConnectionTrait, Statement};
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, error, info, warn};
 
-use crate::context::ScheduledEntry;
+use crate::admin;
 use crate::control_plane::{models::RecurringTaskInfo, utils::clean_sql, ControlPlane};
-use crate::dialect::Dialect;
-use crate::error::QuebecError;
-use crate::notify::NotifyManager;
-use crate::scheduler::enqueue_job;
 
 impl ControlPlane {
     pub async fn recurring_jobs(
@@ -153,87 +149,14 @@ impl ControlPlane {
         State(state): State<Arc<ControlPlane>>,
         Path(id): Path<i64>,
     ) -> Response {
-        if let Err(e) = Self::do_run_recurring_job(&state, id).await {
-            error!("Failed to run recurring job {}: {}", id, e);
+        match admin::run_recurring_now(&state.ctx, admin::RecurringKey::Id(id)).await {
+            Ok(admin::RunRecurringOutcome::NotFound) => {
+                error!("Failed to run recurring job {}: not found", id)
+            }
+            Ok(_) => {}
+            Err(e) => error!("Failed to run recurring job {}: {}", id, e),
         }
         state.redirect_to("/recurring-jobs")
-    }
-
-    async fn do_run_recurring_job(state: &Arc<ControlPlane>, id: i64) -> crate::error::Result<()> {
-        let db = state.ctx.get_db().await?;
-        let db = db.as_ref();
-        let table_config = &state.ctx.table_config;
-        let backend = db.get_database_backend();
-        let p1 = match Dialect::from(backend) {
-            Dialect::Postgres => "$1",
-            Dialect::MySql | Dialect::Sqlite => "?",
-        };
-        let key_col = crate::query_builder::quote_identifier(backend, "key");
-
-        let sql = clean_sql(&format!(
-            "SELECT {}, class_name, queue_name, priority, arguments FROM {} WHERE id = {}",
-            key_col, table_config.recurring_tasks, p1
-        ));
-
-        let row = db
-            .query_one_raw(Statement::from_sql_and_values(
-                backend,
-                &sql,
-                [Value::from(id)],
-            ))
-            .await?
-            .ok_or_else(|| QuebecError::runtime(format!("Recurring task {id} not found")))?;
-
-        let key: String = row.try_get("", "key").unwrap_or_default();
-        let class_name: String = row.try_get("", "class_name").unwrap_or_default();
-        let queue_name: Option<String> = row.try_get("", "queue_name").ok();
-        let priority: Option<i32> = row.try_get("", "priority").ok();
-        let arguments: Option<String> = row.try_get("", "arguments").ok();
-
-        let args = arguments
-            .as_ref()
-            .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(s).ok())
-            .map(|v| {
-                v.into_iter()
-                    .map(|j| serde_yaml::to_value(&j).unwrap_or(serde_yaml::Value::Null))
-                    .collect()
-            });
-
-        let entry = ScheduledEntry {
-            key: Some(key.clone()),
-            class: class_name.clone(),
-            queue: queue_name.clone(),
-            priority,
-            args,
-            schedule: String::new(),
-        };
-
-        let now = chrono::Utc::now().naive_utc();
-        let ctx = state.ctx.clone();
-
-        // enqueue_job opens its own transaction around just the DB writes; its
-        // enqueue hooks stay outside that transaction (M5).
-        let enqueued_queue = enqueue_job(&ctx, db, entry, now).await?;
-
-        // Send NOTIFY after transaction commits (only if job was created).
-        // `should_send_notify` enforces backend + use_listen_notify + per-queue throttle.
-        if let Some(ref queue) = enqueued_queue {
-            if crate::notify::should_send_notify(&state.ctx, queue) {
-                NotifyManager::send_notify(&state.ctx.name, db, queue)
-                    .await
-                    .inspect_err(|e| warn!("Failed to send NOTIFY: {}", e))
-                    .ok();
-            }
-        }
-
-        let actual_queue =
-            enqueued_queue.unwrap_or_else(|| "(skipped - already scheduled)".to_string());
-        info!(
-            "Manually triggered recurring job: {} ({}) -> queue: {}",
-            key, class_name, actual_queue
-        );
-
-        Ok(())
     }
 
     /// Returns turbo-stream updates for recurring job schedule (last_run, next_run)

@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, error};
 
+use crate::admin;
 use crate::control_plane::{
     models::{queue_slug, Pagination, QueueInfo},
     ControlPlane,
@@ -112,22 +113,7 @@ impl ControlPlane {
         State(state): State<Arc<ControlPlane>>,
         Path(queue_name): Path<String>,
     ) -> Response {
-        let db = match state.ctx.get_db().await {
-            Ok(db) => db,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-        let db = db.as_ref();
-        let table_config = &state.ctx.table_config;
-
-        // Insert is idempotent (ON CONFLICT DO NOTHING / INSERT OR IGNORE)
-        if let Err(e) = query_builder::pauses::insert(
-            db,
-            table_config,
-            &queue_name,
-            chrono::Utc::now().naive_utc(),
-        )
-        .await
-        {
+        if let Err(e) = admin::pause_queue(&state.ctx, &queue_name).await {
             error!("Failed to pause queue: {}", e);
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
@@ -139,17 +125,7 @@ impl ControlPlane {
         State(state): State<Arc<ControlPlane>>,
         Path(queue_name): Path<String>,
     ) -> Response {
-        let db = match state.ctx.get_db().await {
-            Ok(db) => db,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-        let db = db.as_ref();
-        let table_config = &state.ctx.table_config;
-
-        // Delete the pause record for this queue using query_builder
-        if let Err(e) =
-            query_builder::pauses::delete_by_queue_name(db, table_config, &queue_name).await
-        {
+        if let Err(e) = admin::resume_queue(&state.ctx, &queue_name).await {
             error!("Failed to resume queue: {}", e);
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
@@ -158,49 +134,19 @@ impl ControlPlane {
     }
 
     pub async fn pause_all_queues(State(state): State<Arc<ControlPlane>>) -> Response {
-        let db = match state.ctx.get_db().await {
-            Ok(db) => db,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-        let db = db.as_ref();
-        let table_config = &state.ctx.table_config;
-
         // Pause-all is a mutating action that must see the current queue set,
-        // so bypass the stale-tolerant cached helper and query jobs directly —
+        // so it bypasses the stale-tolerant cached `get_queue_names` helper —
         // otherwise a queue created within the cache TTL would be missed.
-        let queue_names = match query_builder::jobs::get_queue_names(db, table_config).await {
-            Ok(names) => names,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-
-        let paused = match query_builder::pauses::find_all_queue_names(db, table_config).await {
-            Ok(names) => names,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-
-        let now = chrono::Utc::now().naive_utc();
-        for name in &queue_names {
-            if paused.contains(name) {
-                continue;
-            }
-            if let Err(e) = query_builder::pauses::insert(db, table_config, name, now).await {
-                error!("Failed to pause queue {}: {}", name, e);
-                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-            }
+        if let Err(e) = admin::pause_all(&state.ctx).await {
+            error!("Failed to pause all queues: {}", e);
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
 
         state.redirect_to("/queues")
     }
 
     pub async fn resume_all_queues(State(state): State<Arc<ControlPlane>>) -> Response {
-        let db = match state.ctx.get_db().await {
-            Ok(db) => db,
-            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-        };
-        let db = db.as_ref();
-        let table_config = &state.ctx.table_config;
-
-        if let Err(e) = query_builder::pauses::delete_all(db, table_config).await {
+        if let Err(e) = admin::resume_all(&state.ctx).await {
             error!("Failed to resume all queues: {}", e);
             return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }

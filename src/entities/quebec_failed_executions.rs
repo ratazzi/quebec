@@ -14,8 +14,8 @@ pub trait Retryable {
     /// `concurrency_limit` is honoured even on manual retry. Falls back to a
     /// direct ready_executions insert when the job has no concurrency_key.
     ///
-    /// Returns false when the failed execution is already gone: a concurrent
-    /// retry or discard took it first.
+    /// Returns false when the failed execution is already gone (a concurrent
+    /// retry or discard took it first) or the job row is.
     async fn retry(
         &self,
         txn: &DatabaseTransaction,
@@ -197,8 +197,9 @@ async fn take_all_failed(
 #[allow(async_fn_in_trait)]
 pub trait Discardable {
     /// Discard a failed job by removing it from failed_executions and marking the job as finished.
-    /// Returns whether this call took the failed execution (false when a
-    /// concurrent retry or discard got it first), and the job's batch, if any,
+    /// Returns whether this call discarded the job (false when a concurrent
+    /// retry or discard got the failed execution first, or the job row is
+    /// gone), and the job's batch, if any,
     /// for a completion check after the transaction commits.
     async fn discard(
         &self,
@@ -224,19 +225,20 @@ pub trait Discardable {
     ) -> Result<(u64, Vec<i64>), DbErr>;
 }
 
-/// Mark `job_ids` finished and release their batch tracking rows.
+/// Mark `job_ids` finished and release their batch tracking rows. Returns how
+/// many of the jobs still existed, and the batches they released.
 async fn finish_discarded_jobs(
     txn: &DatabaseTransaction,
     table_config: &TableConfig,
     job_ids: &[i64],
-) -> Result<Vec<i64>, DbErr> {
+) -> Result<(usize, Vec<i64>), DbErr> {
     let jobs = query_builder::jobs::find_by_ids(txn, table_config, job_ids.to_vec()).await?;
     let mut released = Vec::new();
     for job in &jobs {
         query_builder::jobs::mark_finished(txn, table_config, job.id).await?;
         released.extend(crate::batch::release_batched_job(txn, table_config, job).await?);
     }
-    Ok(released)
+    Ok((jobs.len(), released))
 }
 
 #[derive(Clone, Debug, PartialEq, DeriveEntityModel, Eq)]
@@ -282,9 +284,12 @@ impl Retryable for Model {
         if !take_failed(txn, table_config, self).await? {
             return Ok(false);
         }
-        let job = query_builder::jobs::find_by_id(txn, table_config, self.job_id)
-            .await?
-            .ok_or_else(|| DbErr::Custom(format!("Job with ID {} not found", self.job_id)))?;
+        // The job row can be gone when it was cleared after the failed
+        // execution was read; there is nothing left to retry.
+        let Some(job) = query_builder::jobs::find_by_id(txn, table_config, self.job_id).await?
+        else {
+            return Ok(false);
+        };
 
         route_retried_job(txn, table_config, ctx, &job).await?;
 
@@ -331,7 +336,11 @@ impl Discardable for Model {
         if !take_failed(txn, table_config, self).await? {
             return Ok((false, None));
         }
-        let released = finish_discarded_jobs(txn, table_config, &[self.job_id]).await?;
+        // As in retry: a job row that is already gone has nothing to finish.
+        let (finished, released) = finish_discarded_jobs(txn, table_config, &[self.job_id]).await?;
+        if finished == 0 {
+            return Ok((false, None));
+        }
 
         info!("Discarded failed job {}", self.job_id);
         Ok((true, released.into_iter().next()))
@@ -462,7 +471,7 @@ impl Discardable for Entity {
 
         // 2. Take them, then mark only those jobs finished (releasing batch rows)
         let taken = take_all_failed(txn, table_config, &failed_executions).await?;
-        let released = finish_discarded_jobs(txn, table_config, &taken).await?;
+        let (_, released) = finish_discarded_jobs(txn, table_config, &taken).await?;
 
         info!("Discarded all {} failed jobs", taken.len());
         Ok((taken.len() as u64, released))

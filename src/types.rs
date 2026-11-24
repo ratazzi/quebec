@@ -113,7 +113,6 @@ fn secs_to_duration(field: &str, seconds: f64) -> PyResult<Duration> {
 }
 
 use crate::control_plane::{ControlPlane, ControlPlaneExt};
-use crate::dialect::Dialect;
 
 use crate::context::*;
 use crate::core::{PreparedJob, Quebec};
@@ -551,6 +550,16 @@ fn resolve_scheduled_at(
 static INSTANCE_MAP: PyOnceLock<RwLock<HashMap<String, Py<PyQuebec>>>> = PyOnceLock::new();
 
 impl PyQuebec {
+    /// Run an `admin` operation with the GIL released; its `QuebecError`
+    /// surfaces as a Python `RuntimeError`.
+    fn run_admin<T, F>(&self, py: Python<'_>, fut: F) -> PyResult<T>
+    where
+        F: std::future::Future<Output = crate::error::Result<T>> + Send,
+        T: Send,
+    {
+        Ok(py.detach(|| self.rt.block_on(fut))?)
+    }
+
     /// Drop the job-class registry and each class's `quebec` back-reference to
     /// this instance. `register_job_class` makes the two point at each other,
     /// and the registry half lives behind an `Arc`, invisible to Python's GC —
@@ -3920,41 +3929,7 @@ impl PyQuebec {
     ///     bool: True if the failed execution was found and retried,
     ///           False if no failed execution exists for ``job_id``.
     fn retry_failed(&self, py: Python<'_>, job_id: i64) -> PyResult<bool> {
-        use crate::entities::quebec_failed_executions::Retryable;
-        let table_config = self.ctx.table_config.clone();
-        let ctx = self.ctx.clone();
-
-        py.detach(|| {
-            self.rt.block_on(async {
-                let db = self.ctx.get_db().await.map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Database connection failed: {e}"
-                    ))
-                })?;
-                db.transaction::<_, bool, sea_orm::DbErr>(|txn| {
-                    let table_config = table_config.clone();
-                    let ctx = ctx.clone();
-                    Box::pin(async move {
-                        let failed = crate::query_builder::failed_executions::find_by_job_id(
-                            txn,
-                            &table_config,
-                            job_id,
-                        )
-                        .await?;
-                        match failed {
-                            Some(model) => model.retry(txn, &table_config, &ctx).await,
-                            None => Ok(false),
-                        }
-                    })
-                })
-                .await
-                .map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Failed to retry job {job_id}: {e}"
-                    ))
-                })
-            })
-        })
+        self.run_admin(py, crate::admin::retry_failed(&self.ctx, job_id))
     }
 
     /// Discard a single failed job: mark it finished and remove the failed
@@ -3964,42 +3939,7 @@ impl PyQuebec {
     ///     bool: True if the failed execution was found and discarded,
     ///           False if no failed execution exists for ``job_id``.
     fn discard_failed(&self, py: Python<'_>, job_id: i64) -> PyResult<bool> {
-        use crate::entities::quebec_failed_executions::Discardable;
-        let table_config = self.ctx.table_config.clone();
-
-        py.detach(|| {
-            self.rt.block_on(async {
-                let db = self.ctx.get_db().await.map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Database connection failed: {e}"
-                    ))
-                })?;
-                let (discarded, released) = db
-                    .transaction::<_, (bool, Option<i64>), sea_orm::DbErr>(|txn| {
-                        let table_config = table_config.clone();
-                        Box::pin(async move {
-                            let failed = crate::query_builder::failed_executions::find_by_job_id(
-                                txn,
-                                &table_config,
-                                job_id,
-                            )
-                            .await?;
-                            match failed {
-                                Some(model) => model.discard(txn, &table_config).await,
-                                None => Ok((false, None)),
-                            }
-                        })
-                    })
-                    .await
-                    .map_err(|e| {
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "Failed to discard job {job_id}: {e}"
-                        ))
-                    })?;
-                crate::core::finish_released_batches(&self.ctx, &db, released).await;
-                Ok(discarded)
-            })
-        })
+        self.run_admin(py, crate::admin::discard_failed(&self.ctx, job_id))
     }
 
     /// Bulk retry failed jobs matching the given filters. All filters are
@@ -4027,50 +3967,14 @@ impl PyQuebec {
         until: Option<f64>,
         error_like: Option<String>,
     ) -> PyResult<u64> {
-        use crate::entities::quebec_failed_executions::{
-            Entity as FailedExecutionEntity, Retryable,
+        let filter = crate::admin::FailedFilter {
+            class_name,
+            queue_name,
+            since: parse_optional_timestamp(since, "since")?,
+            until: parse_optional_timestamp(until, "until")?,
+            error_like,
         };
-        let table_config = self.ctx.table_config.clone();
-        let ctx = self.ctx.clone();
-        let since = parse_optional_timestamp(since, "since")?;
-        let until = parse_optional_timestamp(until, "until")?;
-
-        py.detach(|| {
-            self.rt.block_on(async {
-                let db = self.ctx.get_db().await.map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Database connection failed: {e}"
-                    ))
-                })?;
-                db.transaction::<_, u64, sea_orm::DbErr>(|txn| {
-                    let table_config = table_config.clone();
-                    let ctx = ctx.clone();
-                    let class_name = class_name.clone();
-                    let queue_name = queue_name.clone();
-                    let error_like = error_like.clone();
-                    Box::pin(async move {
-                        FailedExecutionEntity
-                            .retry_all(
-                                txn,
-                                &table_config,
-                                &ctx,
-                                class_name.as_deref(),
-                                queue_name.as_deref(),
-                                since,
-                                until,
-                                error_like.as_deref(),
-                            )
-                            .await
-                    })
-                })
-                .await
-                .map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Failed to retry all failed jobs: {e}"
-                    ))
-                })
-            })
-        })
+        self.run_admin(py, crate::admin::retry_all_failed(&self.ctx, filter))
     }
 
     /// Bulk discard failed jobs matching the given filters. Same signature
@@ -4086,50 +3990,14 @@ impl PyQuebec {
         until: Option<f64>,
         error_like: Option<String>,
     ) -> PyResult<u64> {
-        use crate::entities::quebec_failed_executions::{
-            Discardable, Entity as FailedExecutionEntity,
+        let filter = crate::admin::FailedFilter {
+            class_name,
+            queue_name,
+            since: parse_optional_timestamp(since, "since")?,
+            until: parse_optional_timestamp(until, "until")?,
+            error_like,
         };
-        let table_config = self.ctx.table_config.clone();
-        let since = parse_optional_timestamp(since, "since")?;
-        let until = parse_optional_timestamp(until, "until")?;
-
-        py.detach(|| {
-            self.rt.block_on(async {
-                let db = self.ctx.get_db().await.map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Database connection failed: {e}"
-                    ))
-                })?;
-                let (count, released) = db
-                    .transaction::<_, (u64, Vec<i64>), sea_orm::DbErr>(|txn| {
-                        let table_config = table_config.clone();
-                        let class_name = class_name.clone();
-                        let queue_name = queue_name.clone();
-                        let error_like = error_like.clone();
-                        Box::pin(async move {
-                            FailedExecutionEntity
-                                .discard_all(
-                                    txn,
-                                    &table_config,
-                                    class_name.as_deref(),
-                                    queue_name.as_deref(),
-                                    since,
-                                    until,
-                                    error_like.as_deref(),
-                                )
-                                .await
-                        })
-                    })
-                    .await
-                    .map_err(|e| {
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "Failed to discard all failed jobs: {e}"
-                        ))
-                    })?;
-                crate::core::finish_released_batches(&self.ctx, &db, released).await;
-                Ok(count)
-            })
-        })
+        self.run_admin(py, crate::admin::discard_all_failed(&self.ctx, filter))
     }
 
     /// Pause a queue so workers stop claiming jobs from it. Dispatched/ready
@@ -4139,28 +4007,7 @@ impl PyQuebec {
     /// Returns:
     ///     bool: True if a new pause record was inserted, False if the queue was already paused.
     fn pause_queue(&self, py: Python<'_>, queue_name: &str) -> PyResult<bool> {
-        let table_config = self.ctx.table_config.clone();
-        let queue_name = queue_name.to_string();
-        py.detach(|| {
-            self.rt.block_on(async {
-                let db = self.ctx.get_db().await.map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Database connection failed: {e}"
-                    ))
-                })?;
-                let inserted_id = crate::query_builder::pauses::insert(
-                    db.as_ref(),
-                    &table_config,
-                    &queue_name,
-                    chrono::Utc::now().naive_utc(),
-                )
-                .await
-                .map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!("Failed to pause queue: {e}"))
-                })?;
-                Ok(inserted_id != 0)
-            })
-        })
+        self.run_admin(py, crate::admin::pause_queue(&self.ctx, queue_name))
     }
 
     /// Resume a paused queue.
@@ -4168,29 +4015,7 @@ impl PyQuebec {
     /// Returns:
     ///     bool: True if a pause record was removed, False if the queue was not paused.
     fn resume_queue(&self, py: Python<'_>, queue_name: &str) -> PyResult<bool> {
-        let table_config = self.ctx.table_config.clone();
-        let queue_name = queue_name.to_string();
-        py.detach(|| {
-            self.rt.block_on(async {
-                let db = self.ctx.get_db().await.map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Database connection failed: {e}"
-                    ))
-                })?;
-                let deleted = crate::query_builder::pauses::delete_by_queue_name(
-                    db.as_ref(),
-                    &table_config,
-                    &queue_name,
-                )
-                .await
-                .map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Failed to resume queue: {e}"
-                    ))
-                })?;
-                Ok(deleted > 0)
-            })
-        })
+        self.run_admin(py, crate::admin::resume_queue(&self.ctx, queue_name))
     }
 
     /// Check whether a specific queue is currently paused.
@@ -4249,51 +4074,7 @@ impl PyQuebec {
     /// Returns:
     ///     int: Number of queues that were newly paused.
     fn pause_all(&self, py: Python<'_>) -> PyResult<u64> {
-        let table_config = self.ctx.table_config.clone();
-        py.detach(|| {
-            self.rt.block_on(async {
-                let db = self.ctx.get_db().await.map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Database connection failed: {e}"
-                    ))
-                })?;
-                let queue_names =
-                    crate::query_builder::jobs::get_queue_names(db.as_ref(), &table_config)
-                        .await
-                        .map_err(|e| {
-                            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                                "Failed to enumerate queues: {e}"
-                            ))
-                        })?;
-                let already_paused =
-                    crate::query_builder::pauses::find_all_queue_names(db.as_ref(), &table_config)
-                        .await
-                        .map_err(|e| {
-                            pyo3::exceptions::PyRuntimeError::new_err(format!(
-                                "Failed to list paused queues: {e}"
-                            ))
-                        })?;
-                let now = chrono::Utc::now().naive_utc();
-                let mut paused: u64 = 0;
-                for name in &queue_names {
-                    if already_paused.contains(name) {
-                        continue;
-                    }
-                    let inserted =
-                        crate::query_builder::pauses::insert(db.as_ref(), &table_config, name, now)
-                            .await
-                            .map_err(|e| {
-                                pyo3::exceptions::PyRuntimeError::new_err(format!(
-                                    "Failed to pause queue {name}: {e}"
-                                ))
-                            })?;
-                    if inserted != 0 {
-                        paused += 1;
-                    }
-                }
-                Ok(paused)
-            })
-        })
+        self.run_admin(py, crate::admin::pause_all(&self.ctx))
     }
 
     /// Resume every paused queue.
@@ -4301,23 +4082,7 @@ impl PyQuebec {
     /// Returns:
     ///     int: Number of pause records deleted.
     fn resume_all(&self, py: Python<'_>) -> PyResult<u64> {
-        let table_config = self.ctx.table_config.clone();
-        py.detach(|| {
-            self.rt.block_on(async {
-                let db = self.ctx.get_db().await.map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Database connection failed: {e}"
-                    ))
-                })?;
-                crate::query_builder::pauses::delete_all(db.as_ref(), &table_config)
-                    .await
-                    .map_err(|e| {
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "Failed to resume all queues: {e}"
-                        ))
-                    })
-            })
-        })
+        self.run_admin(py, crate::admin::resume_all(&self.ctx))
     }
 
     /// Release a single blocked job, the way Solid Queue's
@@ -4335,27 +4100,16 @@ impl PyQuebec {
     ///           execution exists for ``job_id`` or no concurrency slot is
     ///           free; in the latter case the job is still blocked.
     fn unblock(&self, py: Python<'_>, job_id: i64) -> PyResult<bool> {
-        py.detach(|| {
-            self.rt.block_on(async {
-                let db = self.ctx.get_db().await.map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Database connection failed: {e}"
-                    ))
-                })?;
-                crate::dispatcher::release_blocked_by(
-                    &self.ctx,
-                    &db,
-                    crate::query_builder::blocked_executions::BlockedLookup::JobId,
-                    job_id,
-                )
-                .await
-                .map(|outcome| outcome == crate::dispatcher::UnblockOutcome::Released)
-                .map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Failed to unblock job {job_id}: {e}"
-                    ))
-                })
-            })
+        self.run_admin(py, async {
+            let db = self.ctx.get_db().await?;
+            let outcome = crate::dispatcher::release_blocked_by(
+                &self.ctx,
+                &db,
+                crate::query_builder::blocked_executions::BlockedLookup::JobId,
+                job_id,
+            )
+            .await?;
+            Ok(outcome == crate::dispatcher::UnblockOutcome::Released)
         })
     }
 
@@ -4368,48 +4122,8 @@ impl PyQuebec {
     ///     bool: True if a blocked execution existed and was cancelled,
     ///           False if no blocked execution exists for ``job_id``.
     fn cancel_blocked(&self, py: Python<'_>, job_id: i64) -> PyResult<bool> {
-        let table_config = self.ctx.table_config.clone();
-        py.detach(|| {
-            self.rt.block_on(async {
-                let db = self.ctx.get_db().await.map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Database connection failed: {e}"
-                    ))
-                })?;
-                let ctx = self.ctx.clone();
-                let (cancelled, released) = db
-                    .transaction::<_, (bool, Option<i64>), sea_orm::DbErr>(|txn| {
-                        let table_config = table_config.clone();
-                        let ctx = ctx.clone();
-                        Box::pin(async move {
-                            let rows = crate::query_builder::blocked_executions::delete_by_job_id(
-                                txn,
-                                &table_config,
-                                job_id,
-                            )
-                            .await?;
-                            if rows == 0 {
-                                return Ok((false, None));
-                            }
-                            // Release before the delete: the FK cascade would
-                            // drop the tracking row without telling us which
-                            // batch to re-check.
-                            let released = crate::batch::release_job(&ctx, txn, job_id).await?;
-                            crate::query_builder::jobs::delete_by_id(txn, &table_config, job_id)
-                                .await?;
-                            Ok((true, released))
-                        })
-                    })
-                    .await
-                    .map_err(|e| {
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "Failed to cancel blocked job {job_id}: {e}"
-                        ))
-                    })?;
-                crate::core::finish_released_batches(&self.ctx, &db, released).await;
-                Ok(cancelled)
-            })
-        })
+        let key = crate::admin::ExecutionKey::JobId(job_id);
+        self.run_admin(py, crate::admin::cancel_blocked(&self.ctx, key))
     }
 
     /// Release matching blocked jobs, one at a time in blocked order
@@ -4431,26 +4145,15 @@ impl PyQuebec {
         class_name: Option<String>,
         queue_name: Option<String>,
     ) -> PyResult<u64> {
-        py.detach(|| {
-            self.rt.block_on(async {
-                let db = self.ctx.get_db().await.map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Database connection failed: {e}"
-                    ))
-                })?;
-                crate::dispatcher::release_blocked_matching(
-                    &self.ctx,
-                    &db,
-                    class_name.as_deref(),
-                    queue_name.as_deref(),
-                )
-                .await
-                .map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Failed to unblock all blocked jobs: {e}"
-                    ))
-                })
-            })
+        self.run_admin(py, async {
+            let db = self.ctx.get_db().await?;
+            Ok(crate::dispatcher::release_blocked_matching(
+                &self.ctx,
+                &db,
+                class_name.as_deref(),
+                queue_name.as_deref(),
+            )
+            .await?)
         })
     }
 
@@ -4463,46 +4166,8 @@ impl PyQuebec {
     ///     bool: True if a scheduled execution existed and was cancelled,
     ///           False if no scheduled execution exists for ``job_id``.
     fn cancel_scheduled(&self, py: Python<'_>, job_id: i64) -> PyResult<bool> {
-        let table_config = self.ctx.table_config.clone();
-        py.detach(|| {
-            self.rt.block_on(async {
-                let db = self.ctx.get_db().await.map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Database connection failed: {e}"
-                    ))
-                })?;
-                let ctx = self.ctx.clone();
-                let (cancelled, released) = db
-                    .transaction::<_, (bool, Option<i64>), sea_orm::DbErr>(|txn| {
-                        let table_config = table_config.clone();
-                        let ctx = ctx.clone();
-                        Box::pin(async move {
-                            let rows =
-                                crate::query_builder::scheduled_executions::delete_by_job_id(
-                                    txn,
-                                    &table_config,
-                                    job_id,
-                                )
-                                .await?;
-                            if rows == 0 {
-                                return Ok((false, None));
-                            }
-                            crate::query_builder::jobs::mark_finished(txn, &table_config, job_id)
-                                .await?;
-                            let released = crate::batch::release_job(&ctx, txn, job_id).await?;
-                            Ok((true, released))
-                        })
-                    })
-                    .await
-                    .map_err(|e| {
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "Failed to cancel scheduled job {job_id}: {e}"
-                        ))
-                    })?;
-                crate::core::finish_released_batches(&self.ctx, &db, released).await;
-                Ok(cancelled)
-            })
-        })
+        let key = crate::admin::ExecutionKey::JobId(job_id);
+        self.run_admin(py, crate::admin::cancel_scheduled(&self.ctx, key))
     }
 
     /// Pause a recurring task so the scheduler skips its occurrences.
@@ -4646,96 +4311,15 @@ impl PyQuebec {
     /// job.
     ///
     /// Returns:
-    ///     bool: True if the task was found and a job was enqueued, False if
-    ///           no recurring task exists with that key. (Also False in the
-    ///           rare case where another scheduler claims the same
-    ///           ``(task_key, scheduled_at)`` slot first.)
+    ///     bool: True if the task was found and a job was enqueued. False if
+    ///           no recurring task exists with that key, or if the job was not
+    ///           enqueued: an enqueue hook skipped it, its concurrency policy
+    ///           is ``Discard`` and the limit is reached, or another scheduler
+    ///           claimed the same ``(task_key, scheduled_at)`` slot first.
     fn run_recurring_now(&self, py: Python<'_>, key: String) -> PyResult<bool> {
-        use crate::context::ScheduledEntry;
-        use crate::scheduler::enqueue_job;
-        use sea_orm::{ConnectionTrait, Statement, Value as DbValue};
-
-        let ctx = self.ctx.clone();
-        let table_config = self.ctx.table_config.clone();
-        py.detach(|| {
-            self.rt.block_on(async {
-                let db = ctx.get_db().await.map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Database connection failed: {e}"
-                    ))
-                })?;
-                let db_ref = db.as_ref();
-                let backend = db_ref.get_database_backend();
-                let p1 = match Dialect::from(backend) {
-                    Dialect::Postgres => "$1",
-                    Dialect::MySql | Dialect::Sqlite => "?",
-                };
-                // `key` is a reserved word in MySQL, so quote it for every backend.
-                let key_col = crate::query_builder::quote_identifier(backend, "key");
-
-                let sql = format!(
-                    "SELECT class_name, queue_name, priority, arguments FROM {} WHERE {} = {}",
-                    table_config.recurring_tasks, key_col, p1
-                );
-                let row = db_ref
-                    .query_one_raw(Statement::from_sql_and_values(
-                        backend,
-                        &sql,
-                        [DbValue::from(key.clone())],
-                    ))
-                    .await
-                    .map_err(|e| {
-                        pyo3::exceptions::PyRuntimeError::new_err(format!(
-                            "Failed to look up recurring task {key}: {e}"
-                        ))
-                    })?;
-
-                let Some(row) = row else {
-                    return Ok(false);
-                };
-
-                let class_name: String = row.try_get("", "class_name").unwrap_or_default();
-                let queue_name: Option<String> = row.try_get("", "queue_name").ok();
-                let priority: Option<i32> = row.try_get("", "priority").ok();
-                let arguments: Option<String> = row.try_get("", "arguments").ok();
-
-                let args = arguments
-                    .as_ref()
-                    .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(s).ok())
-                    .map(|v| {
-                        v.into_iter()
-                            .map(|j| serde_yaml::to_value(&j).unwrap_or(serde_yaml::Value::Null))
-                            .collect()
-                    });
-
-                let entry = ScheduledEntry {
-                    key: Some(key.clone()),
-                    class: class_name,
-                    queue: queue_name,
-                    priority,
-                    args,
-                    schedule: String::new(),
-                };
-
-                let now = chrono::Utc::now().naive_utc();
-                // enqueue_job opens its own transaction around just the DB
-                // writes; its enqueue hooks stay outside that transaction (M5).
-                let enqueued_queue = enqueue_job(&ctx, db_ref, entry, now).await.map_err(|e| {
-                    pyo3::exceptions::PyRuntimeError::new_err(format!(
-                        "Failed to enqueue recurring task {key}: {e}"
-                    ))
-                })?;
-
-                if let Some(ref queue) = enqueued_queue {
-                    if crate::notify::should_send_notify(&ctx, queue) {
-                        let _ = crate::notify::NotifyManager::send_notify(&ctx.name, db_ref, queue)
-                            .await;
-                    }
-                }
-
-                Ok(enqueued_queue.is_some())
-            })
-        })
+        let key = crate::admin::RecurringKey::Key(key);
+        let outcome = self.run_admin(py, crate::admin::run_recurring_now(&self.ctx, key))?;
+        Ok(outcome == crate::admin::RunRecurringOutcome::Enqueued)
     }
 }
 

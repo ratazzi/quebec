@@ -555,3 +555,50 @@ def test_parse_timestamp_handles_negative_fractional(qc_with_sqlalchemy) -> None
     assert qc.retry_all_failed(until=-0.5) == 0
     session.expire_all()
     assert _count(session, prefix, "failed_executions") == 1
+
+
+def _fail_then_delete_job(qc_with_sqlalchemy) -> int:
+    """Leave a failed execution whose job row is gone, the state a concurrent
+    cleanup produces between the failed-execution and job lookups. The
+    SQLAlchemy SQLite connection does not enforce foreign keys, so deleting
+    the job does not cascade to the failed execution."""
+    if not qc_with_sqlalchemy["db_url"].startswith("sqlite"):
+        pytest.skip("needs a connection that does not enforce foreign keys")
+    qc = qc_with_sqlalchemy["qc"]
+    session = qc_with_sqlalchemy["session"]
+    prefix = qc_with_sqlalchemy["prefix"]
+
+    qc.register_job(FailingJob)
+    job = _enqueue_and_fail(qc, FailingJob)
+    session.execute(text(f"DELETE FROM {prefix}_jobs WHERE id = :id"), {"id": job.id})
+    session.commit()
+    assert _count(session, prefix, "failed_executions") == 1
+    return job.id
+
+
+def _post(qc, path):
+    req = quebec.AsgiRequest("POST", path, "", [], b"", "")
+    status, _headers, _body = qc.handle_control_plane_request(req)
+    return status
+
+
+def test_retry_failed_returns_false_when_job_vanished(qc_with_sqlalchemy) -> None:
+    job_id = _fail_then_delete_job(qc_with_sqlalchemy)
+    assert qc_with_sqlalchemy["qc"].retry_failed(job_id) is False
+
+
+def test_discard_failed_returns_false_when_job_vanished(qc_with_sqlalchemy) -> None:
+    job_id = _fail_then_delete_job(qc_with_sqlalchemy)
+    assert qc_with_sqlalchemy["qc"].discard_failed(job_id) is False
+
+
+def test_control_plane_retry_returns_404_when_job_vanished(qc_with_sqlalchemy) -> None:
+    job_id = _fail_then_delete_job(qc_with_sqlalchemy)
+    assert _post(qc_with_sqlalchemy["qc"], f"/failed-jobs/{job_id}/retry") == 404
+
+
+def test_control_plane_discard_returns_404_when_job_vanished(
+    qc_with_sqlalchemy,
+) -> None:
+    job_id = _fail_then_delete_job(qc_with_sqlalchemy)
+    assert _post(qc_with_sqlalchemy["qc"], f"/failed-jobs/{job_id}/delete") == 404
