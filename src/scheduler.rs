@@ -979,8 +979,8 @@ impl Scheduler {
 
     pub async fn run(&self) -> Result<()> {
         let db = self.ctx.get_db().await?;
-        let interval = tokio::time::interval(self.ctx.dispatcher_polling_interval);
-        let heartbeat_interval = tokio::time::interval(self.ctx.process_heartbeat_interval);
+        let interval = crate::utils::ticker(self.ctx.dispatcher_polling_interval);
+        let heartbeat_interval = crate::utils::ticker(self.ctx.process_heartbeat_interval);
 
         let _delta = chrono::Duration::seconds(
             self.ctx

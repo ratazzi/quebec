@@ -12,6 +12,12 @@ const NANOID_ALPHABET: [char; 36] = [
     't', 'u', 'v', 'w', 'x', 'y', 'z', '0', '1', '2', '3', '4', '5', '6', '7', '8', '9',
 ];
 
+/// `tokio::time::interval` for a configured period. A period of zero is
+/// accepted by the config but panics in tokio, so it ticks every millisecond.
+pub fn ticker(period: std::time::Duration) -> tokio::time::Interval {
+    tokio::time::interval(period.max(std::time::Duration::from_millis(1)))
+}
+
 /// Generate a 12-character lowercase alphanumeric job ID using nanoid
 pub fn generate_job_id() -> String {
     nanoid::nanoid!(12, &NANOID_ALPHABET)

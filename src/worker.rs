@@ -5136,11 +5136,11 @@ impl Worker {
 
     pub async fn run_main_loop(&self) -> Result<()> {
         // Don't acquire long-term connections here, get them when needed
-        let mut polling_interval = tokio::time::interval(self.ctx.worker_polling_interval);
-        let mut heartbeat_interval = tokio::time::interval(self.ctx.process_heartbeat_interval);
+        let mut polling_interval = crate::utils::ticker(self.ctx.worker_polling_interval);
+        let mut heartbeat_interval = crate::utils::ticker(self.ctx.process_heartbeat_interval);
         // Maintenance interval: 3x heartbeat interval (same as Solid Queue's process_alive_threshold)
         let mut maintenance_interval =
-            tokio::time::interval(self.ctx.process_heartbeat_interval * 3);
+            crate::utils::ticker(self.ctx.process_heartbeat_interval * 3);
         // Cleanup interval for clearing finished jobs (disabled if zero)
         let cleanup_enabled = !self.ctx.cleanup_interval.is_zero();
         let cleanup_duration = if cleanup_enabled {

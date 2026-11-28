@@ -34,8 +34,8 @@ impl Dispatcher {
     }
 
     pub async fn run(&self) -> Result<()> {
-        let mut polling_interval = tokio::time::interval(self.ctx.dispatcher_polling_interval);
-        let mut heartbeat_interval = tokio::time::interval(self.ctx.process_heartbeat_interval);
+        let mut polling_interval = crate::utils::ticker(self.ctx.dispatcher_polling_interval);
+        let mut heartbeat_interval = crate::utils::ticker(self.ctx.process_heartbeat_interval);
         // Orphan check: detect supervisor death via ppid change (Solid Queue parity).
         // Only armed when running as a supervisor-managed child.
         let supervised = self
