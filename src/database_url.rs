@@ -184,13 +184,19 @@ fn normalize(input: &str) -> String {
     normalize_sqlite(&stripped)
 }
 
-/// `postgresql+psycopg://...` → `postgresql://...`
+/// `postgresql+psycopg://...` → `postgresql://...`. Only a real scheme
+/// (RFC 3986: a letter, then letters, digits, `+`, `-` or `.`) before the
+/// first `://` counts; anything else is left alone.
 fn strip_driver_suffix(url: &str) -> String {
     let Some(scheme_end) = url.find("://") else {
         return url.to_string();
     };
     let scheme = &url[..scheme_end];
-    let Some(plus) = scheme.find('+') else {
+    let is_scheme = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+        && scheme
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+    let Some(plus) = scheme.find('+').filter(|_| is_scheme) else {
         return url.to_string();
     };
     format!("{}{}", &scheme[..plus], &url[scheme_end..])
@@ -230,6 +236,19 @@ fn normalize_sqlite(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn leaves_a_driver_suffix_lookalike_outside_the_scheme() {
+        assert_eq!(
+            strip_driver_suffix("sqlite:dir+x://name.db"),
+            "sqlite:dir+x://name.db"
+        );
+        assert_eq!(strip_driver_suffix("+x://h/db"), "+x://h/db");
+        assert_eq!(
+            strip_driver_suffix("sqlite+pysqlite:///tmp/a.db"),
+            "sqlite:///tmp/a.db"
+        );
+    }
 
     #[test]
     fn strips_sqlalchemy_driver_suffix() {
