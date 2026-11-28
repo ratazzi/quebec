@@ -4927,8 +4927,16 @@ impl ActiveJob {
         strategy: Py<PyAny>,
     ) -> PyResult<()> {
         let strategy = strategy.extract::<RescueStrategy>(py)?;
-        let rescue_strategies = cls.getattr("rescue_strategies")?;
-        rescue_strategies.call_method1("append", (strategy.clone(),))?;
+        // The worker reads `rescue_from`. Build a new list for this class
+        // instead of appending to one it may inherit from a parent class.
+        let mut strategies = if cls.hasattr("rescue_from")? {
+            cls.getattr("rescue_from")?
+                .extract::<Vec<RescueStrategy>>()?
+        } else {
+            Vec::new()
+        };
+        strategies.push(strategy);
+        cls.setattr("rescue_from", strategies)?;
         Ok(())
     }
 
