@@ -941,8 +941,13 @@ impl Scheduler {
         loop {
             tokio::select! {
                 _ = heartbeat_interval.tick() => {
-                    self.heartbeat(db, process).await?;
-                    trace!("Scheduler heartbeat");
+                    // Like the dispatcher, a failed heartbeat is retried on
+                    // the next tick: returning here would leave the task
+                    // loops running and the process row behind.
+                    match self.heartbeat(db, process).await {
+                        Ok(()) => trace!("Scheduler heartbeat"),
+                        Err(e) => warn!("Failed to flush scheduler heartbeat: {}", e),
+                    }
                 }
                 // Detect supervisor death: if our ppid changed we were reparented.
                 _ = parent_check_interval.tick(), if supervised => {
@@ -974,8 +979,8 @@ impl Scheduler {
 
     pub async fn run(&self) -> Result<()> {
         let db = self.ctx.get_db().await?;
-        let interval = tokio::time::interval(self.ctx.dispatcher_polling_interval);
-        let heartbeat_interval = tokio::time::interval(self.ctx.process_heartbeat_interval);
+        let interval = crate::utils::ticker(self.ctx.dispatcher_polling_interval);
+        let heartbeat_interval = crate::utils::ticker(self.ctx.process_heartbeat_interval);
 
         let _delta = chrono::Duration::seconds(
             self.ctx
