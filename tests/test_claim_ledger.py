@@ -172,6 +172,29 @@ def test_claim_sets_dispatched(qc_with_sqlalchemy, db_assert):
     del execution
 
 
+def test_drain_one_records_the_claim_as_dispatched(qc_with_sqlalchemy, db_assert):
+    """`drain_one` claims through `claim_job`, which must record the claim
+    like `drain_batch`, or a graceful shutdown leaves it claimed instead of
+    handing it back."""
+    ctx = qc_with_sqlalchemy
+    qc = ctx["qc"]
+    session = ctx["session"]
+    prefix = ctx["prefix"]
+
+    qc.register_job(_IdleJob)
+    qc.register_worker_process()
+
+    enqueued = _IdleJob.perform_later(qc)
+    execution = qc.drain_one()  # Held: dropping it clears the entry.
+
+    session.expire_all()
+    claimed_id = _claimed_id(session, prefix, enqueued.id)
+    assert qc._ledger_state(claimed_id) == 0
+
+    execution.perform()
+    assert qc._ledger_state(claimed_id) is None
+
+
 def test_perform_removes_from_ledger(qc_with_sqlalchemy, db_assert):
     """A successful perform() removes the claim from the ledger."""
     ctx = qc_with_sqlalchemy

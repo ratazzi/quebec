@@ -3409,6 +3409,10 @@ impl Worker {
         self.finish_deferred_unblocks(&db).await;
         let job =
             job?.ok_or_else(|| QuebecError::Database(DbErr::Custom("No job found".into())))?;
+        // As in `claim_jobs`: a claimed row is Dispatched until it performs,
+        // which is what lets a graceful shutdown hand it back.
+        self.ctx
+            .ledger_set(job.id, crate::context::ClaimState::Dispatched);
 
         Ok(job)
     }
