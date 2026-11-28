@@ -799,7 +799,6 @@ impl Scheduler {
                     break;
                 }
             };
-            last_planned = Some(next_wall);
 
             trace!("next_wall: {:?}", next_wall);
 
@@ -842,6 +841,10 @@ impl Scheduler {
                     continue;
                 }
             };
+            // Only an occurrence we actually wait for counts as planned: the
+            // backoff above retries the same search, so recording it there
+            // would skip this run.
+            last_planned = Some(next_wall);
             let scheduled_at = next_wall.naive_utc();
             let deadline = now_monotonic + delay;
 
