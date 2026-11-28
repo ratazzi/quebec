@@ -179,3 +179,31 @@ def test_overview_recent_failures_link_to_the_failed_job(qc_with_sqlalchemy) -> 
     rendered = html.unescape(bytes(body).decode())
     links = re.findall(r'href="/quebec/jobs/(\d+)"', rendered)
     assert links == [str(failed_job_id)]
+
+
+def test_overview_active_workers_use_the_alive_threshold(qc_with_sqlalchemy) -> None:
+    """A worker that heartbeated within `process_alive_threshold` (300s by
+    default, heartbeats every 60s) is alive, like on the workers page."""
+    session = qc_with_sqlalchemy["session"]
+    prefix = qc_with_sqlalchemy["prefix"]
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
+    for pid, seconds_ago in ((4242, 45), (4343, 600)):
+        heartbeat = now - timedelta(seconds=seconds_ago)
+        session.execute(
+            text(
+                f"INSERT INTO {prefix}_processes "
+                "(kind, last_heartbeat_at, pid, hostname, metadata, created_at, name) "
+                "VALUES ('Worker', :heartbeat, :pid, 'host', NULL, :heartbeat, :name)"
+            ),
+            {"heartbeat": heartbeat, "pid": pid, "name": f"Worker-{pid}"},
+        )
+    session.commit()
+
+    request = quebec.AsgiRequest("GET", "/", "hours=24", [], b"", "/quebec")
+    status, _headers, body = qc_with_sqlalchemy["qc"].handle_control_plane_request(
+        request
+    )
+    assert status == 200
+    match = re.search(r"Active Workers</h3>\s*<p[^>]*>(\d+)</p>", bytes(body).decode())
+    assert match is not None
+    assert int(match[1]) == 1

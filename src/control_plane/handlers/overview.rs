@@ -175,18 +175,16 @@ impl ControlPlane {
             None => "N/A".to_string(),
         };
 
-        // Get number of active workers using query_builder
-        let heartbeat_threshold = now - chrono::Duration::seconds(30);
+        // Processes alive by the same threshold as the workers page.
+        let alive_threshold = chrono::Duration::from_std(state.ctx.process_alive_threshold)
+            .unwrap_or(chrono::Duration::MAX);
+        let heartbeat_threshold = now
+            .checked_sub_signed(alive_threshold)
+            .unwrap_or(NaiveDateTime::MIN);
         let active_workers =
             query_builder::processes::count_active(db, table_config, heartbeat_threshold)
                 .await
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-
-        // Get number of active workers in previous period (simplified here, should query historical data)
-        let prev_active_workers = active_workers; // Assume no change, should get from historical data
-
-        // Calculate change in number of active workers
-        let active_workers_change = active_workers as i32 - prev_active_workers as i32;
 
         // Calculate failure rate using query_builder
         let failed_jobs = query_builder::failed_executions::count_created_in_range(
@@ -547,7 +545,6 @@ impl ControlPlane {
         context.insert("avg_job_duration", &avg_job_duration);
         context.insert("avg_duration_change", &avg_duration_change);
         context.insert("active_workers", &active_workers);
-        context.insert("active_workers_change", &active_workers_change);
         context.insert("failed_jobs_rate", &failed_jobs_rate);
         context.insert("failed_rate_change", &failed_rate_change);
 
