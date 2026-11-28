@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 import quebec
 from sqlalchemy import text
 
@@ -117,3 +118,21 @@ def test_after_executed_retry_treats_missing_claim_as_committed(
     assert db_assert.count_claimed_executions() == 0
     assert db_assert.count_failed_executions() == 0
     assert qc._ledger_state(claimed_id) is None
+
+
+@pytest.mark.parametrize("error", [SystemExit(3), KeyboardInterrupt()])
+def test_post_records_a_base_exception_as_a_failure(
+    qc_with_sqlalchemy, db_assert, error
+) -> None:
+    """Only `post(None, ...)` means success: an interpreter-level exception
+    that is not an `Exception` still failed the job."""
+    qc = qc_with_sqlalchemy["qc"]
+    qc.register_job(ExecutingJob)
+    enqueued = ExecutingJob.perform_later(qc, "base-exception", status="queued")
+    execution = qc.drain_one()
+
+    execution.post(error, "")
+
+    assert not db_assert.job_is_finished(enqueued.id)
+    assert db_assert.count_claimed_executions() == 0
+    assert db_assert.count_failed_executions() == 1

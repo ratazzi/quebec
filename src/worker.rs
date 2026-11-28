@@ -2352,11 +2352,13 @@ impl Execution {
     }
 
     fn post(&mut self, py: Python, exc: &Bound<'_, PyAny>, traceback: &str) {
-        let result = if !exc.is_instance_of::<PyException>() {
+        // `post(None, ...)` reports success. Any exception, including a
+        // `BaseException` such as `SystemExit`, failed the job.
+        let result = if exc.is_none() {
             Ok(self.job.clone())
         } else {
-            let Some(e) = exc.cast::<PyException>().ok() else {
-                error!("Failed to downcast exception");
+            let Some(e) = exc.cast::<PyBaseException>().ok() else {
+                error!("Execution.post expects None or an exception, got {}", exc);
                 return;
             };
 
