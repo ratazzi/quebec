@@ -2,6 +2,9 @@
 Quebec instance does not keep it and its runtime alive."""
 
 import gc
+import subprocess
+import sys
+import textwrap
 import weakref
 
 import quebec
@@ -32,3 +35,28 @@ def test_close_releases_registered_handlers(db_url, test_prefix) -> None:
     gc.collect()
 
     assert [ref() for ref in refs] == [None] * len(refs)
+
+
+def test_a_stop_handler_can_close_the_instance(db_url, test_prefix) -> None:
+    """Handlers run outside the lock on their list: `close()` clears that list
+    and must not wait for the invocation that called it."""
+    script = textwrap.dedent(
+        """
+        import sys
+        import quebec
+
+        qc = quebec.Quebec(sys.argv[1], table_name_prefix=sys.argv[2])
+        qc.on_stop(qc.close)
+        qc.invoke_stop_handlers()
+        print("closed")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, db_url, test_prefix],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "closed" in result.stdout
