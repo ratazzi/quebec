@@ -568,7 +568,10 @@ pub struct AppContext {
     /// override (single-process and per-slot `apply_worker_config` alike).
     pub(crate) has_explicit_worker_threads: bool,
     pub(crate) has_explicit_worker_polling: bool,
-    pub(crate) has_explicit_worker_max_rss: bool,
+    /// The recycle threshold from code or env, before queue.yml. A worker
+    /// entry's `memory_recycle_at` overrides it for that entry only; an entry
+    /// without one falls back to this, not to another entry's value.
+    pub(crate) base_worker_max_rss_bytes: Option<u64>,
     /// Whether the dispatcher runs concurrency maintenance (expiring stale
     /// semaphores + unblocking blocked jobs) each polling cycle. Default true.
     pub dispatcher_concurrency_maintenance: bool,
@@ -1357,7 +1360,7 @@ impl AppContext {
             has_explicit_dispatcher_concurrency_maintenance: false,
             has_explicit_worker_threads: false,
             has_explicit_worker_polling: false,
-            has_explicit_worker_max_rss: false,
+            base_worker_max_rss_bytes: None,
             dispatcher_concurrency_maintenance: true,
             dispatcher_batch_maintenance: true,
             worker_polling_interval: Duration::from_millis(100),
@@ -1572,7 +1575,7 @@ impl AppContext {
                 .has_explicit_dispatcher_concurrency_maintenance,
             has_explicit_worker_threads: self.has_explicit_worker_threads,
             has_explicit_worker_polling: self.has_explicit_worker_polling,
-            has_explicit_worker_max_rss: self.has_explicit_worker_max_rss,
+            base_worker_max_rss_bytes: self.base_worker_max_rss_bytes,
             dispatcher_concurrency_maintenance: self.dispatcher_concurrency_maintenance,
             dispatcher_batch_maintenance: self.dispatcher_batch_maintenance,
             worker_polling_interval: self.worker_polling_interval,

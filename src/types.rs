@@ -231,15 +231,16 @@ fn apply_worker_cfg_to(
     ctx: &mut AppContext,
     worker_cfg: &crate::config::WorkerConfig,
 ) -> PyResult<()> {
-    if let Some(threads) = worker_cfg.threads {
+    if let Some(threads) = worker_cfg
+        .threads
+        .filter(|_| !ctx.has_explicit_worker_threads)
+    {
         if threads == 0 {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "worker threads must be >= 1",
             ));
         }
-        if !ctx.has_explicit_worker_threads {
-            ctx.worker_threads = threads as u64;
-        }
+        ctx.worker_threads = threads as u64;
     }
     if let Some(polling_interval) = worker_cfg.polling_interval {
         let polling_interval = secs_to_duration("worker_polling_interval", polling_interval)?;
@@ -247,20 +248,25 @@ fn apply_worker_cfg_to(
             ctx.worker_polling_interval = polling_interval;
         }
     }
+    // An entry's own threshold overrides code and env (see the README);
+    // without one it gets the code/env value, never a sibling entry's.
     match worker_cfg.recycle_threshold() {
-        // Absent, or set in code/env: leave whatever the constructor set.
-        crate::config::RecycleThreshold::Inherit => {}
-        _ if ctx.has_explicit_worker_max_rss => {}
+        crate::config::RecycleThreshold::Inherit => {
+            ctx.worker_max_rss_bytes = ctx.base_worker_max_rss_bytes;
+        }
         crate::config::RecycleThreshold::Disabled => ctx.worker_max_rss_bytes = None,
         crate::config::RecycleThreshold::Bytes(bytes) => ctx.worker_max_rss_bytes = Some(bytes),
-        crate::config::RecycleThreshold::Invalid => warn!(
-            "queue.yml memory_recycle_at: cannot parse {:?}; ignoring this field",
-            worker_cfg
-                .memory_recycle_at
-                .as_ref()
-                .map(|s| s.as_str())
-                .unwrap_or("")
-        ),
+        crate::config::RecycleThreshold::Invalid => {
+            warn!(
+                "queue.yml memory_recycle_at: cannot parse {:?}; ignoring this field",
+                worker_cfg
+                    .memory_recycle_at
+                    .as_ref()
+                    .map(|s| s.as_str())
+                    .unwrap_or("")
+            );
+            ctx.worker_max_rss_bytes = ctx.base_worker_max_rss_bytes;
+        }
     }
     if worker_cfg.queues.is_some() {
         ctx.worker_queues = worker_cfg.queues.clone();
@@ -1158,7 +1164,6 @@ impl PyQuebec {
         // Verify the value is actually extractable, not just present
         let has_explicit_threads = has_explicit_u64(kwargs, "worker_threads");
         let has_explicit_polling = has_explicit_duration(kwargs, "worker_polling_interval");
-        let has_explicit_max_rss = has_explicit_u64(kwargs, "worker_max_rss_mb");
 
         // Same treatment for dispatcher fields: distinguish "user explicitly
         // set this via code/env" from "still at the default value" so a
@@ -1178,7 +1183,7 @@ impl PyQuebec {
             has_explicit_bool(kwargs, "dispatcher_concurrency_maintenance");
         _ctx.has_explicit_worker_threads = has_explicit_threads;
         _ctx.has_explicit_worker_polling = has_explicit_polling;
-        _ctx.has_explicit_worker_max_rss = has_explicit_max_rss;
+        _ctx.base_worker_max_rss_bytes = _ctx.worker_max_rss_bytes;
 
         if _ctx.worker_threads == 0 {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -2257,6 +2262,7 @@ impl PyQuebec {
             dict.set_item(key, value.as_secs_f64())?;
         }
         dict.set_item("dispatcher_batch_size", self.ctx.dispatcher_batch_size)?;
+        dict.set_item("worker_max_rss_bytes", self.ctx.worker_max_rss_bytes)?;
         Ok(dict.into())
     }
 
@@ -2325,7 +2331,7 @@ impl PyQuebec {
     /// probe has succeeded.
     fn supervisor_resource_limits_from_config(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
         let out = PyDict::new(py);
-        let default_max_rss = self.ctx.worker_max_rss_bytes;
+        let default_max_rss = self.ctx.base_worker_max_rss_bytes;
         out.set_item("default_worker_max_rss_bytes", default_max_rss)?;
 
         let env = std::env::var("QUEBEC_ENV").ok();
