@@ -648,17 +648,26 @@ class Supervisor:
 
         # Companion defaults, mirroring limits_from_config: only a real byte
         # count implies them, and only when the caller did not override them.
+        # A companion still at its default follows memory_max both ways.
         if isinstance(memory_max, int):
-            if "memory_swap_max" not in provided and memory_swap_max is None:
+            if "memory_swap_max" not in provided and (
+                memory_swap_max is None or swap_defaulted
+            ):
                 memory_swap_max = 0
                 swap_defaulted = True
-            if (
-                "memory_oom_group" not in provided
-                and memory_oom_group is None
-                and not reset_oom_group
+            if "memory_oom_group" not in provided and (
+                (memory_oom_group is None and not reset_oom_group)
+                or oom_group_defaulted
             ):
                 memory_oom_group = True
                 oom_group_defaulted = True
+        elif "memory_max" in provided:
+            # Clearing the ceiling takes back the defaults it brought in,
+            # writing the kernel's own values; explicitly set ones stay.
+            if swap_defaulted:
+                memory_swap_max = UNLIMITED
+            if oom_group_defaulted:
+                memory_oom_group = False
 
         new = Limits(
             memory_max=memory_max,
