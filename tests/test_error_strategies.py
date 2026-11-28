@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from datetime import timedelta
+from typing import ClassVar
 
 import quebec
 from sqlalchemy import text
@@ -415,3 +416,56 @@ def test_rescue_handler_error_does_not_spend_its_retry_budget(
 
     assert db_assert.count_scheduled_executions() == 1
     assert db_assert.count_failed_executions() == 0
+
+
+class RegisteredRescueJob(quebec.BaseClass):
+    rescued: ClassVar[list[str]] = []
+
+    def perform(self, value: int) -> None:
+        raise ValueError(f"registered {value}")
+
+
+class UnrelatedJob(quebec.BaseClass):
+    def perform(self) -> None:
+        pass
+
+
+def test_registered_rescue_strategy_rescues_only_its_class(
+    qc_with_sqlalchemy, db_assert
+) -> None:
+    qc = qc_with_sqlalchemy["qc"]
+    RegisteredRescueJob.rescued = []
+    strategy = quebec.RescueStrategy(
+        (ValueError,), lambda job, exc: RegisteredRescueJob.rescued.append(str(exc))
+    )
+    RegisteredRescueJob.register_rescue_strategy(strategy)
+    qc.register_job(RegisteredRescueJob)
+
+    RegisteredRescueJob.perform_later(qc, 3)
+    qc.drain_one().perform()
+
+    assert RegisteredRescueJob.rescued == ["registered 3"]
+    assert db_assert.count_failed_executions() == 0
+    # The strategy belongs to RegisteredRescueJob alone.
+    assert getattr(UnrelatedJob, "rescue_from", []) == []
+    assert getattr(quebec.BaseClass, "rescue_from", []) == []
+
+
+def test_registering_on_a_subclass_leaves_the_parent_strategies_alone() -> None:
+    class Parent(quebec.BaseClass):
+        rescue_from: ClassVar[list] = [
+            quebec.RescueStrategy((KeyError,), lambda job, exc: None)
+        ]
+
+        def perform(self) -> None:
+            pass
+
+    class Child(Parent):
+        pass
+
+    Child.register_rescue_strategy(
+        quebec.RescueStrategy((ValueError,), lambda job, exc: None)
+    )
+
+    assert len(Parent.rescue_from) == 1
+    assert len(Child.rescue_from) == 2
