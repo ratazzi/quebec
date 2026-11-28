@@ -1119,9 +1119,11 @@ impl PyQuebec {
         // Try to load configuration file BEFORE creating AppContext
         // This allows code parameters to override config file values
         // Priority: code parameters > QUEBEC_ENV env var > defaults
-        let env = kwargs
+        let explicit_env = kwargs
             .and_then(|kw| kw.get_item("env").ok().flatten())
-            .and_then(|v| v.extract::<String>().ok())
+            .and_then(|v| v.extract::<String>().ok());
+        let env = explicit_env
+            .clone()
             .or_else(|| std::env::var("QUEBEC_ENV").ok());
 
         let config = crate::config::QueueConfig::find(env.as_deref())
@@ -1152,6 +1154,7 @@ impl PyQuebec {
             has_explicit_duration(kwargs, "dispatcher_concurrency_maintenance_interval");
 
         let mut _ctx = AppContext::new(dsn.clone(), db_option, opt.clone(), options);
+        _ctx.explicit_env = explicit_env;
         _ctx.has_explicit_dispatcher_polling = has_explicit_dispatcher_polling;
         _ctx.has_explicit_dispatcher_batch_size = has_explicit_dispatcher_batch_size;
         _ctx.has_explicit_dispatcher_maintenance = has_explicit_dispatcher_maintenance;
@@ -2269,7 +2272,7 @@ impl PyQuebec {
     /// dict suitable for `Supervisor(plan=...)`, or `None` if the config file
     /// is absent or specifies fewer than 2 total child processes.
     fn supervisor_plan_from_config(&self, py: Python<'_>) -> PyResult<Option<Py<PyDict>>> {
-        let env = std::env::var("QUEBEC_ENV").ok();
+        let env = self.ctx.config_env();
         let Some(config) = crate::config::QueueConfig::find(env.as_deref()).ok() else {
             return Ok(None);
         };
@@ -2320,7 +2323,7 @@ impl PyQuebec {
         let default_max_rss = self.ctx.worker_max_rss_bytes;
         out.set_item("default_worker_max_rss_bytes", default_max_rss)?;
 
-        let env = std::env::var("QUEBEC_ENV").ok();
+        let env = self.ctx.config_env();
         let Some(config) = crate::config::QueueConfig::find(env.as_deref()).ok() else {
             return Ok(out.into());
         };
@@ -2401,7 +2404,7 @@ impl PyQuebec {
     ///
     /// No-op if no config file is loaded or the `workers` section is missing.
     fn apply_worker_config(&mut self, py: Python<'_>, slot_index: usize) -> PyResult<()> {
-        let env = std::env::var("QUEBEC_ENV").ok();
+        let env = self.ctx.config_env();
         let workers_opt = crate::config::QueueConfig::find(env.as_deref())
             .ok()
             .and_then(|c| c.workers);
@@ -2444,7 +2447,7 @@ impl PyQuebec {
     /// apply_worker_config; constructor/env overrides remain authoritative for
     /// polling interval, batch size, and concurrency-maintenance interval.
     fn apply_dispatcher_config(&mut self, py: Python<'_>, slot_index: usize) -> PyResult<()> {
-        let env = std::env::var("QUEBEC_ENV").ok();
+        let env = self.ctx.config_env();
         let dispatchers_opt = crate::config::QueueConfig::find(env.as_deref())
             .ok()
             .and_then(|c| c.dispatchers);

@@ -617,6 +617,7 @@ impl Scheduler {
 
     pub(crate) fn parse_schedule_file(
         contents: &str,
+        env: Option<&str>,
     ) -> Result<Vec<HashMap<String, ScheduledEntry>>> {
         // Parse as multi-environment config (Solid Queue format)
         // Format: { development: { task1: {...}, task2: {...} }, production: {...} }
@@ -637,13 +638,16 @@ impl Scheduler {
 
         // Use strict environment parser — refuse to fall back to wrong environment,
         // because stale-row deletion would wipe the correct environment's tasks.
-        let tasks = crate::utils::parse_env_config_strict(env_config, None)?;
+        let tasks = crate::utils::parse_env_config_strict(env_config, env)?;
         info!("Loaded {} scheduled tasks", tasks.len());
         Ok(vec![tasks])
     }
 
     /// Load schedule from file path, returns None if no path provided
-    fn load_schedule(path: Option<String>) -> Result<Option<Vec<HashMap<String, ScheduledEntry>>>> {
+    fn load_schedule(
+        path: Option<String>,
+        env: Option<&str>,
+    ) -> Result<Option<Vec<HashMap<String, ScheduledEntry>>>> {
         let Some(path) = path else {
             info!("No schedule file found, running without scheduled tasks");
             return Ok(None);
@@ -653,7 +657,7 @@ impl Scheduler {
         let contents = std::fs::read_to_string(&path)
             .inspect_err(|e| error!("Failed to read schedule file {}: {}", path, e))?;
 
-        Self::parse_schedule_file(&contents).map(Some)
+        Self::parse_schedule_file(&contents, env).map(Some)
     }
 
     /// Sync scheduled tasks to database (upsert recurring_tasks table)
@@ -990,7 +994,8 @@ impl Scheduler {
                 .unwrap_or(1),
         );
 
-        let schedule = Self::load_schedule(Self::find_schedule_path())?;
+        let env = self.ctx.config_env();
+        let schedule = Self::load_schedule(Self::find_schedule_path(), env.as_deref())?;
         trace!("Schedule: {:?}", schedule);
 
         // Match Solid Queue: when recurring_tasks is empty, don't start Scheduler.
@@ -1120,7 +1125,7 @@ development:
   <<: *default
 "#;
         let result = run_with_env("development", || {
-            Scheduler::parse_schedule_file(yaml).expect("merge key expansion must succeed")
+            Scheduler::parse_schedule_file(yaml, None).expect("merge key expansion must succeed")
         });
         assert_eq!(result.len(), 1);
         let tasks = &result[0];
@@ -1143,7 +1148,7 @@ development:
     schedule: "every 1 minute"
 "#;
         let result = run_with_env("development", || {
-            Scheduler::parse_schedule_file(yaml).expect("flat schedule must still parse")
+            Scheduler::parse_schedule_file(yaml, None).expect("flat schedule must still parse")
         });
         assert!(result[0].contains_key("flat_job"));
     }
