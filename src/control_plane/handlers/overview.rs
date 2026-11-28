@@ -558,7 +558,7 @@ impl ControlPlane {
         };
         let recent_failed_jobs_sql = clean_sql(&format!(
             r#"SELECT
-            f.id,
+            j.id,
             j.class_name,
             j.queue_name,
             f.created_at as failed_at,
