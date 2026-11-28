@@ -1458,7 +1458,9 @@ class Supervisor:
             try:
                 os.kill(pid, sig)
             except ProcessLookupError:
-                self._children.pop(pid, None)
+                # Already gone, and no exit status left to read: still sweep
+                # its claims and cgroup like any other reaped child.
+                self._reclaim_child(pid, self._children.pop(pid, None), None)
 
     def _reap_until(self, *, deadline: float) -> None:
         while self._children and time.monotonic() < deadline:
