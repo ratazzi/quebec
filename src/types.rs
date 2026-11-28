@@ -1898,6 +1898,17 @@ impl PyQuebec {
             self.ctx.job_metrics.recorder().stop();
         });
         self.release_job_classes(py);
+        // Handlers are often closures over this instance; holding them would
+        // keep it, its runtime and its pool alive after close.
+        for handlers in [
+            &self.start_handlers,
+            &self.stop_handlers,
+            &self.shutdown_handlers,
+            &self.worker.start_handlers,
+            &self.worker.stop_handlers,
+        ] {
+            handlers.write().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         Ok(())
     }
 
