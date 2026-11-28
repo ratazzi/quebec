@@ -106,7 +106,10 @@ def _system_exit_code(exc: SystemExit) -> int:
         return 0
     if isinstance(code, int):
         return int(code)
-    print(code, file=sys.stderr)
+    try:
+        print(code, file=sys.stderr)
+    except BaseException:
+        pass  # The status matters more than the message: never skip the exit.
     return 1
 
 
@@ -1065,8 +1068,10 @@ class Supervisor:
             except SystemExit as e:
                 os._exit(_system_exit_code(e))
             except BaseException:
-                logger.exception("Child (%s, %d) crashed", role, index)
-                os._exit(1)
+                try:
+                    logger.exception("Child (%s, %d) crashed", role, index)
+                finally:
+                    os._exit(1)
         else:
             # --- parent ---
             os.close(barrier_r)

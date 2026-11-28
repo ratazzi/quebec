@@ -255,6 +255,15 @@ class TestSupervisorChildExit:
         `sys.exit(code)`: a message means failure."""
         assert _system_exit_code(SystemExit(code)) == expected
 
+    def test_system_exit_code_survives_an_unwritable_stderr(self, monkeypatch):
+        """The child calls os._exit with this status; failing to print the
+        message must not raise past it into the supervisor's own cleanup."""
+        stderr = open(os.devnull, "w")
+        stderr.close()
+        monkeypatch.setattr("sys.stderr", stderr)
+
+        assert _system_exit_code(SystemExit("bad")) == 1
+
     def test_kill_children_reclaims_a_child_that_is_already_gone(self, qc):
         done = subprocess.Popen(["true"])
         done.wait()  # Reaped: signalling its pid now raises ProcessLookupError.
