@@ -367,6 +367,28 @@ development:
         finally:
             inst.close()
 
+    def test_single_process_applies_memory_recycle_at(
+        self, monkeypatch, tmp_path, db_url, test_prefix
+    ):
+        queue_yml = tmp_path / "queue.yml"
+        queue_yml.write_text(
+            """
+development:
+  workers:
+    - memory_recycle_at: 256MiB
+"""
+        )
+        monkeypatch.setenv("QUEBEC_CONFIG", str(queue_yml))
+        monkeypatch.delenv("QUEBEC_ENV", raising=False)
+        monkeypatch.delenv("QUEBEC_WORKER_MAX_RSS_MB", raising=False)
+
+        inst = quebec.Quebec(db_url, table_name_prefix=test_prefix)
+        try:
+            limits = inst.supervisor_resource_limits_from_config()
+            assert limits["default_worker_max_rss_bytes"] == 256 * 1024 * 1024
+        finally:
+            inst.close()
+
     def test_apply_dispatcher_config_preserves_explicit_constructor_values(
         self, monkeypatch, tmp_path, db_url, test_prefix
     ):

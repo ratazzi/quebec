@@ -1205,27 +1205,9 @@ impl PyQuebec {
             // child processes call apply_worker_config(index) to override.
             if let Some(workers) = config.workers {
                 if let Some(worker) = workers.first() {
-                    // Code/env parameters take precedence over config file
-                    if let Some(threads) = worker.threads {
-                        if !has_explicit_threads {
-                            if threads == 0 {
-                                return Err(pyo3::exceptions::PyValueError::new_err(
-                                    "worker_threads must be >= 1 (set via queue.yml workers.threads)",
-                                ));
-                            }
-                            _ctx.worker_threads = threads as u64;
-                        }
-                    }
-                    if let Some(polling_interval) = worker.polling_interval {
-                        if !has_explicit_polling {
-                            _ctx.worker_polling_interval =
-                                secs_to_duration("worker_polling_interval", polling_interval)?;
-                        }
-                    }
-                    // Apply queue configuration (always apply from config if present, as there's no code parameter for this)
-                    if worker.queues.is_some() {
-                        _ctx.worker_queues = worker.queues.clone();
-                    }
+                    // Code/env parameters take precedence over config file,
+                    // the same rules as a supervisor slot's worker config.
+                    apply_worker_cfg_to(&mut _ctx, worker)?;
                 }
             }
 
