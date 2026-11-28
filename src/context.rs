@@ -1132,6 +1132,9 @@ impl AppContext {
             if let Some(v) = get_bool("recurring_pause") {
                 ctx.recurring_pause = v;
             }
+            if let Some(v) = get_bool("dispatcher_concurrency_maintenance") {
+                ctx.dispatcher_concurrency_maintenance = v;
+            }
             if let Some(v) = get_bool("dispatcher_batch_maintenance") {
                 ctx.dispatcher_batch_maintenance = v;
             }

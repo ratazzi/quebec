@@ -270,3 +270,24 @@ def test_dispatcher_sweep_repairs_stale_row(env) -> None:
     )
     assert batch.succeeded
     assert _count(env, "jobs", "WHERE class_name = 'OnFinish'") == 1
+
+
+def test_concurrency_maintenance_kwarg_and_env(
+    monkeypatch, db_url, test_prefix
+) -> None:
+    monkeypatch.delenv("QUEBEC_CONFIG", raising=False)
+    inst = quebec.Quebec(
+        db_url,
+        table_name_prefix=test_prefix,
+        dispatcher_concurrency_maintenance=False,
+    )
+    try:
+        assert inst._dispatcher_concurrency_maintenance() is False
+    finally:
+        inst.close()
+    monkeypatch.setenv("QUEBEC_DISPATCHER_CONCURRENCY_MAINTENANCE", "false")
+    inst = quebec.Quebec(db_url, table_name_prefix=test_prefix)
+    try:
+        assert inst._dispatcher_concurrency_maintenance() is False
+    finally:
+        inst.close()
