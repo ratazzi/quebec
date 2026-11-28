@@ -335,6 +335,38 @@ development:
         with pytest.raises(ValueError, match="within Duration range"):
             qc.apply_dispatcher_config(1)
 
+    def test_apply_worker_config_preserves_explicit_constructor_values(
+        self, monkeypatch, tmp_path, db_url, test_prefix
+    ):
+        queue_yml = tmp_path / "queue.yml"
+        queue_yml.write_text(
+            """
+development:
+  workers:
+    - threads: 7
+      polling_interval: 5.0
+      memory_recycle_at: 512MiB
+"""
+        )
+        monkeypatch.setenv("QUEBEC_CONFIG", str(queue_yml))
+        monkeypatch.delenv("QUEBEC_ENV", raising=False)
+
+        inst = quebec.Quebec(
+            db_url,
+            table_name_prefix=test_prefix,
+            worker_threads=2,
+            worker_polling_interval=0.5,
+            worker_max_rss_mb=100,
+        )
+        try:
+            inst.apply_worker_config(0)
+            assert inst.worker_threads == 2
+            assert inst._config_snapshot()["worker_polling_interval"] == 0.5
+            limits = inst.supervisor_resource_limits_from_config()
+            assert limits["default_worker_max_rss_bytes"] == 100 * 1024 * 1024
+        finally:
+            inst.close()
+
     def test_apply_dispatcher_config_preserves_explicit_constructor_values(
         self, monkeypatch, tmp_path, db_url, test_prefix
     ):

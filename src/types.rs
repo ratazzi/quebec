@@ -237,15 +237,20 @@ fn apply_worker_cfg_to(
                 "worker threads must be >= 1",
             ));
         }
-        ctx.worker_threads = threads as u64;
+        if !ctx.has_explicit_worker_threads {
+            ctx.worker_threads = threads as u64;
+        }
     }
     if let Some(polling_interval) = worker_cfg.polling_interval {
-        ctx.worker_polling_interval =
-            secs_to_duration("worker polling_interval", polling_interval)?;
+        let polling_interval = secs_to_duration("worker_polling_interval", polling_interval)?;
+        if !ctx.has_explicit_worker_polling {
+            ctx.worker_polling_interval = polling_interval;
+        }
     }
     match worker_cfg.recycle_threshold() {
-        // Absent: leave whatever the constructor/env set.
+        // Absent, or set in code/env: leave whatever the constructor set.
         crate::config::RecycleThreshold::Inherit => {}
+        _ if ctx.has_explicit_worker_max_rss => {}
         crate::config::RecycleThreshold::Disabled => ctx.worker_max_rss_bytes = None,
         crate::config::RecycleThreshold::Bytes(bytes) => ctx.worker_max_rss_bytes = Some(bytes),
         crate::config::RecycleThreshold::Invalid => warn!(
@@ -1153,6 +1158,7 @@ impl PyQuebec {
         // Verify the value is actually extractable, not just present
         let has_explicit_threads = has_explicit_u64(kwargs, "worker_threads");
         let has_explicit_polling = has_explicit_duration(kwargs, "worker_polling_interval");
+        let has_explicit_max_rss = has_explicit_u64(kwargs, "worker_max_rss_mb");
 
         // Same treatment for dispatcher fields: distinguish "user explicitly
         // set this via code/env" from "still at the default value" so a
@@ -1170,6 +1176,9 @@ impl PyQuebec {
         _ctx.has_explicit_dispatcher_maintenance = has_explicit_dispatcher_maintenance;
         _ctx.has_explicit_dispatcher_concurrency_maintenance =
             has_explicit_bool(kwargs, "dispatcher_concurrency_maintenance");
+        _ctx.has_explicit_worker_threads = has_explicit_threads;
+        _ctx.has_explicit_worker_polling = has_explicit_polling;
+        _ctx.has_explicit_worker_max_rss = has_explicit_max_rss;
 
         if _ctx.worker_threads == 0 {
             return Err(pyo3::exceptions::PyValueError::new_err(
