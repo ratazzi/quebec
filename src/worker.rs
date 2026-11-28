@@ -1568,8 +1568,19 @@ impl Execution {
         //     possibly-executed InFlight job is skipped by graceful shutdown's
         //     release (never requeued) rather than leaking, even if the owning
         //     `Execution` is kept alive by the Python runner and never dropped.
-        let _in_flight =
-            crate::context::InFlightGuard::new(self.ctx.claim_ledger.clone(), self.claimed.id);
+        let Some(_in_flight) =
+            crate::context::InFlightGuard::begin(self.ctx.claim_ledger.clone(), self.claimed.id)
+        else {
+            warn!(
+                claimed_id = self.claimed.id,
+                job_id = self.job.id,
+                "Not performing: the claim was handed back or already ran"
+            );
+            return Err(QuebecError::runtime(format!(
+                "claimed execution {} is no longer held by this worker",
+                self.claimed.id
+            )));
+        };
 
         let supervised = self
             .ctx
