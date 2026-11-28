@@ -93,6 +93,17 @@ fn has_explicit_duration(kwargs: Option<&Bound<'_, PyDict>>, key: &str) -> bool 
             .is_some()
 }
 
+fn has_explicit_bool(kwargs: Option<&Bound<'_, PyDict>>, key: &str) -> bool {
+    kwargs
+        .and_then(|values| values.get_item(key).ok().flatten())
+        .and_then(|value| value.extract::<bool>().ok())
+        .is_some()
+        || std::env::var(config_env_key(key))
+            .ok()
+            .and_then(|value| crate::context::parse_bool_env(&value))
+            .is_some()
+}
+
 fn has_explicit_u64(kwargs: Option<&Bound<'_, PyDict>>, key: &str) -> bool {
     kwargs
         .and_then(|values| values.get_item(key).ok().flatten())
@@ -278,7 +289,9 @@ fn apply_dispatcher_cfg_to(
         }
     }
     if let Some(enabled) = dispatcher_cfg.concurrency_maintenance {
-        ctx.dispatcher_concurrency_maintenance = enabled;
+        if !ctx.has_explicit_dispatcher_concurrency_maintenance {
+            ctx.dispatcher_concurrency_maintenance = enabled;
+        }
     }
     if let Some(enabled) = dispatcher_cfg.batch_maintenance {
         ctx.dispatcher_batch_maintenance = enabled;
@@ -1155,6 +1168,8 @@ impl PyQuebec {
         _ctx.has_explicit_dispatcher_polling = has_explicit_dispatcher_polling;
         _ctx.has_explicit_dispatcher_batch_size = has_explicit_dispatcher_batch_size;
         _ctx.has_explicit_dispatcher_maintenance = has_explicit_dispatcher_maintenance;
+        _ctx.has_explicit_dispatcher_concurrency_maintenance =
+            has_explicit_bool(kwargs, "dispatcher_concurrency_maintenance");
 
         if _ctx.worker_threads == 0 {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -1230,7 +1245,9 @@ impl PyQuebec {
                         }
                     }
                     if let Some(enabled) = dispatcher.concurrency_maintenance {
-                        _ctx.dispatcher_concurrency_maintenance = enabled;
+                        if !_ctx.has_explicit_dispatcher_concurrency_maintenance {
+                            _ctx.dispatcher_concurrency_maintenance = enabled;
+                        }
                     }
                     if let Some(enabled) = dispatcher.batch_maintenance {
                         _ctx.dispatcher_batch_maintenance = enabled;

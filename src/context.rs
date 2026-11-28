@@ -561,6 +561,9 @@ pub struct AppContext {
     pub(crate) has_explicit_dispatcher_polling: bool,
     pub(crate) has_explicit_dispatcher_batch_size: bool,
     pub(crate) has_explicit_dispatcher_maintenance: bool,
+    /// `dispatcher_concurrency_maintenance` given in code or env, which
+    /// queue.yml must not override.
+    pub(crate) has_explicit_dispatcher_concurrency_maintenance: bool,
     /// Whether the dispatcher runs concurrency maintenance (expiring stale
     /// semaphores + unblocking blocked jobs) each polling cycle. Default true.
     pub dispatcher_concurrency_maintenance: bool,
@@ -807,7 +810,7 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn parse_bool_env(s: &str) -> Option<bool> {
+pub(crate) fn parse_bool_env(s: &str) -> Option<bool> {
     match s.to_lowercase().as_str() {
         "true" | "1" | "yes" => Some(true),
         "false" | "0" | "no" => Some(false),
@@ -1346,6 +1349,7 @@ impl AppContext {
             has_explicit_dispatcher_polling: false,
             has_explicit_dispatcher_batch_size: false,
             has_explicit_dispatcher_maintenance: false,
+            has_explicit_dispatcher_concurrency_maintenance: false,
             dispatcher_concurrency_maintenance: true,
             dispatcher_batch_maintenance: true,
             worker_polling_interval: Duration::from_millis(100),
@@ -1556,6 +1560,8 @@ impl AppContext {
             has_explicit_dispatcher_polling: self.has_explicit_dispatcher_polling,
             has_explicit_dispatcher_batch_size: self.has_explicit_dispatcher_batch_size,
             has_explicit_dispatcher_maintenance: self.has_explicit_dispatcher_maintenance,
+            has_explicit_dispatcher_concurrency_maintenance: self
+                .has_explicit_dispatcher_concurrency_maintenance,
             dispatcher_concurrency_maintenance: self.dispatcher_concurrency_maintenance,
             dispatcher_batch_maintenance: self.dispatcher_batch_maintenance,
             worker_polling_interval: self.worker_polling_interval,

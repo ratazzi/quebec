@@ -291,3 +291,31 @@ def test_concurrency_maintenance_kwarg_and_env(
         assert inst._dispatcher_concurrency_maintenance() is False
     finally:
         inst.close()
+
+
+def test_concurrency_maintenance_kwarg_beats_queue_yml(
+    monkeypatch, tmp_path, db_url, test_prefix
+) -> None:
+    monkeypatch.setenv(
+        "QUEBEC_CONFIG",
+        _queue_yml(
+            tmp_path,
+            """
+development:
+  dispatchers:
+    - concurrency_maintenance: true
+""",
+        ),
+    )
+    monkeypatch.delenv("QUEBEC_ENV", raising=False)
+    inst = quebec.Quebec(
+        db_url,
+        table_name_prefix=test_prefix,
+        dispatcher_concurrency_maintenance=False,
+    )
+    try:
+        assert inst._dispatcher_concurrency_maintenance() is False
+        inst.apply_dispatcher_config(0)
+        assert inst._dispatcher_concurrency_maintenance() is False
+    finally:
+        inst.close()
