@@ -137,3 +137,45 @@ def test_overview_queue_failure_rates_keep_queue_and_time_boundaries(
         )
         assert match is not None, f"missing queue performance row for {name}"
         assert (int(match[1]), int(match[2])) == (processed, failed_rate)
+
+
+def test_overview_recent_failures_link_to_the_failed_job(qc_with_sqlalchemy) -> None:
+    qc = qc_with_sqlalchemy["qc"]
+    session = qc_with_sqlalchemy["session"]
+    prefix = qc_with_sqlalchemy["prefix"]
+    qc.register_job(OverviewWork)
+    qc.perform_all_later([OverviewWork.build(index) for index in range(3)])
+    job_ids = (
+        session.execute(text(f"SELECT id FROM {prefix}_jobs ORDER BY id"))
+        .scalars()
+        .all()
+    )
+    failed_job_id = job_ids[-1]
+    session.execute(
+        text(f"DELETE FROM {prefix}_ready_executions WHERE job_id = :id"),
+        {"id": failed_job_id},
+    )
+    session.execute(
+        text(
+            f"INSERT INTO {prefix}_failed_executions (job_id, error, created_at) "
+            "VALUES (:id, :error, :now)"
+        ),
+        {
+            "id": failed_job_id,
+            "error": "fixture failure",
+            "now": datetime.now(timezone.utc).replace(tzinfo=None),
+        },
+    )
+    session.commit()
+    failure_id = session.execute(
+        text(f"SELECT id FROM {prefix}_failed_executions")
+    ).scalar_one()
+    # The bug only shows when the two ids differ.
+    assert failure_id != failed_job_id
+
+    request = quebec.AsgiRequest("GET", "/", "hours=24", [], b"", "/quebec")
+    status, _headers, body = qc.handle_control_plane_request(request)
+    assert status == 200
+    rendered = html.unescape(bytes(body).decode())
+    links = re.findall(r'href="/quebec/jobs/(\d+)"', rendered)
+    assert links == [str(failed_job_id)]
