@@ -169,3 +169,24 @@ def test_retry_out_of_attempts_fails_the_job(qc_with_sqlalchemy, db_assert) -> N
     assert db_assert.count_claimed_executions() == 0
     assert db_assert.count_scheduled_executions() == 0
     assert db_assert.count_failed_executions() == 1
+
+
+def test_retry_with_a_failing_wait_fails_the_job(qc_with_sqlalchemy, db_assert) -> None:
+    """A custom `wait` that raises fails the job, as the worker's own
+    `retry_on` does, instead of leaving the claim behind."""
+    qc = qc_with_sqlalchemy["qc"]
+    qc.register_job(ExecutingJob)
+    enqueued = ExecutingJob.perform_later(qc, "manual-retry", status="queued")
+    execution = qc.drain_one()
+
+    def wait(attempt):
+        raise RuntimeError("no delay for you")
+
+    strategy = quebec.RetryStrategy((ValueError,), wait=wait, attempts=3)
+
+    execution.retry(strategy, ValueError("try again"))
+
+    assert not db_assert.job_is_finished(enqueued.id)
+    assert db_assert.count_claimed_executions() == 0
+    assert db_assert.count_scheduled_executions() == 0
+    assert db_assert.count_failed_executions() == 1

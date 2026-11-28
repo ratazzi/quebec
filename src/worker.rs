@@ -2420,7 +2420,15 @@ impl Execution {
             self.post(py, exc, "");
             return Ok(());
         }
-        let scheduled_at = strategy.next_attempt_at(py, i64::from(exception_count) + 1)?;
+        // A custom `wait` that raises fails the job with its error, as the
+        // worker's `retry_on` does (`fail_with_error`).
+        let scheduled_at = match strategy.next_attempt_at(py, i64::from(exception_count) + 1) {
+            Ok(at) => at,
+            Err(wait_error) => {
+                self.post(py, wait_error.value(py).as_any(), "");
+                return Ok(());
+            }
+        };
         warn!(
             "Attempt {} scheduled due to `{}' on {:?}",
             format!("#{}", exception_count + 1).bright_purple(),
