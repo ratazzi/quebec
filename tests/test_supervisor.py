@@ -26,6 +26,7 @@ from quebec.supervisor import (
     _ExitStatus,
     _SlotState,
     _decode_status,
+    _system_exit_code,
 )
 
 from .helpers import insert_returning_id
@@ -240,6 +241,17 @@ class TestSupervisorExitStatus:
 
         assert sup._slots[(ROLE_WORKER, 0)].disabled is True
         assert spawned == []
+
+
+class TestSupervisorChildExit:
+    @pytest.mark.parametrize(
+        ("code", "expected"),
+        [(None, 0), (0, 0), (3, 3), ("fatal: bad config", 1), (False, 0)],
+    )
+    def test_system_exit_code_matches_python(self, code, expected):
+        """A child ends with the status the interpreter itself would give
+        `sys.exit(code)`: a message means failure."""
+        assert _system_exit_code(SystemExit(code)) == expected
 
 
 class TestApplyConfig:

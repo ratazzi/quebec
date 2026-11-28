@@ -97,6 +97,19 @@ class _SlotState:
     disabled: bool = False
 
 
+def _system_exit_code(exc: SystemExit) -> int:
+    """The process status the interpreter gives `sys.exit(code)`: None is
+    success, an int is used as is, and anything else (a message) is printed
+    to stderr and means failure."""
+    code = exc.code
+    if code is None:
+        return 0
+    if isinstance(code, int):
+        return int(code)
+    print(code, file=sys.stderr)
+    return 1
+
+
 def _decode_status(status: int) -> _ExitStatus:
     if os.WIFEXITED(status):
         return _ExitStatus(
@@ -1041,8 +1054,7 @@ class Supervisor:
                     raise ValueError(f"unknown role {role!r}")
                 os._exit(0)
             except SystemExit as e:
-                code = e.code if isinstance(e.code, int) else 0
-                os._exit(code)
+                os._exit(_system_exit_code(e))
             except BaseException:
                 logger.exception("Child (%s, %d) crashed", role, index)
                 os._exit(1)
