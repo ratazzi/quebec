@@ -3,17 +3,17 @@ use axum::{
     http::StatusCode,
     response::{Html, Response},
 };
-use sea_orm::{ConnectionTrait, DbErr, Statement, TransactionTrait, Value};
+use sea_orm::{ConnectionTrait, Statement, Value};
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, error, info};
 
+use crate::admin;
 use crate::control_plane::{
     models::{FilterOptions, Pagination, ScheduledJobInfo},
     utils::clean_sql,
     ControlPlane,
 };
-use crate::query_builder;
 
 impl ControlPlane {
     pub async fn scheduled_jobs(
@@ -249,53 +249,14 @@ impl ControlPlane {
         State(state): State<Arc<ControlPlane>>,
         Path(id): Path<i64>,
     ) -> Response {
-        let db = match state.ctx.get_db().await {
-            Ok(db) => db,
-            Err(e) => {
-                error!("Failed to obtain db for scheduled job {} cancel: {}", id, e);
-                return Self::error_response();
-            }
-        };
-        let db = db.as_ref();
-        let table_config = state.ctx.table_config.clone();
-
-        // Use transaction to operate
-        let ctx = state.ctx.clone();
-        let txn_result = db
-            .transaction::<_, Option<i64>, DbErr>(|txn| {
-                let table_config = table_config.clone();
-                let ctx = ctx.clone();
-                Box::pin(async move {
-                    // Find scheduled execution record to cancel using query_builder
-                    let scheduled_execution =
-                        query_builder::scheduled_executions::find_by_id(txn, &table_config, id)
-                            .await?;
-
-                    let Some(execution) = scheduled_execution else {
-                        return Err(DbErr::Custom(format!(
-                            "Scheduled job with ID {id} not found"
-                        )));
-                    };
-
-                    // Mark job as finished using query_builder
-                    query_builder::jobs::mark_finished(txn, &table_config, execution.job_id)
-                        .await?;
-                    let released = crate::batch::release_job(&ctx, txn, execution.job_id).await?;
-
-                    // Delete scheduled_execution record using query_builder
-                    query_builder::scheduled_executions::delete_by_id(txn, &table_config, id)
-                        .await?;
-
-                    info!("Cancelled scheduled job ID: {}", id);
-                    Ok(released)
-                })
-            })
-            .await;
-
-        match txn_result {
-            Ok(released) => {
-                crate::core::finish_released_batches(&state.ctx, db, released).await;
+        match admin::cancel_scheduled(&state.ctx, admin::ExecutionKey::Id(id)).await {
+            Ok(true) => {
+                info!("Cancelled scheduled job ID: {}", id);
                 state.redirect_to("/scheduled-jobs")
+            }
+            Ok(false) => {
+                error!("Failed to cancel scheduled job {}: not found", id);
+                Self::error_response()
             }
             Err(e) => {
                 error!("Failed to cancel scheduled job {}: {}", id, e);

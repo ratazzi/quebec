@@ -3,11 +3,11 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
 };
-use sea_orm::{DbErr, TransactionTrait};
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, error, info, instrument};
 
+use crate::admin;
 use crate::control_plane::{
     models::{BlockedJobInfo, FilterOptions, Pagination},
     ControlPlane,
@@ -221,48 +221,15 @@ impl ControlPlane {
         headers: HeaderMap,
         Path(id): Path<i64>,
     ) -> Response {
-        let db = match state.ctx.get_db().await {
-            Ok(db) => db,
-            Err(e) => {
-                error!("Failed to get db connection: {}", e);
-                return Self::error_response();
-            }
-        };
-        let db = db.as_ref();
-        let table_config = state.ctx.table_config.clone();
         let redirect = state.referer_or(&headers, "/blocked-jobs");
 
-        let ctx = state.ctx.clone();
-        match db
-            .transaction::<_, (i64, Option<i64>), DbErr>(|txn| {
-                let table_config = table_config.clone();
-                let ctx = ctx.clone();
-                Box::pin(async move {
-                    let blocked_execution =
-                        query_builder::blocked_executions::find_by_id(txn, &table_config, id)
-                            .await?
-                            .ok_or_else(|| {
-                                DbErr::Custom(format!("Blocked execution with ID {id} not found"))
-                            })?;
-
-                    let job_id = blocked_execution.job_id;
-                    query_builder::blocked_executions::delete_by_id(txn, &table_config, id).await?;
-                    // Release before the delete: the FK cascade would drop the
-                    // tracking row without telling us which batch to re-check.
-                    let released = crate::batch::release_job(&ctx, txn, job_id).await?;
-                    query_builder::jobs::delete_by_id(txn, &table_config, job_id).await?;
-                    Ok((job_id, released))
-                })
-            })
-            .await
-        {
-            Ok((job_id, released)) => {
-                crate::core::finish_released_batches(&state.ctx, db, released).await;
-                info!("Cancelled blocked job ID: {}, job ID: {}", id, job_id);
+        match admin::cancel_blocked(&state.ctx, admin::ExecutionKey::Id(id)).await {
+            Ok(true) => {
+                info!("Cancelled blocked execution ID: {}", id);
                 Self::redirect_back(&redirect)
             }
-            Err(e) if e.to_string().contains("not found") => {
-                info!("Blocked job {} already gone: {}", id, e);
+            Ok(false) => {
+                info!("Blocked job {} already gone", id);
                 Self::not_found_response()
             }
             Err(e) => {

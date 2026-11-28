@@ -3,17 +3,14 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{Html, IntoResponse, Response},
 };
-use sea_orm::{DbErr, TransactionTrait};
 use std::sync::Arc;
 use std::time::Instant;
 use tracing::{debug, error, info, instrument};
 
+use crate::admin;
 use crate::control_plane::{
     models::{FailedJobInfo, FilterOptions, Pagination},
     ControlPlane,
-};
-use crate::entities::quebec_failed_executions::{
-    Discardable, Entity as FailedExecutionEntity, Retryable,
 };
 use crate::query_builder;
 
@@ -159,45 +156,15 @@ impl ControlPlane {
         headers: HeaderMap,
         Path(id): Path<i64>,
     ) -> Response {
-        let db = match state.ctx.get_db().await {
-            Ok(db) => db,
-            Err(_) => return Self::error_response(),
-        };
-        let db = db.as_ref();
-        let table_config = state.ctx.table_config.clone();
-        let ctx = state.ctx.clone();
         let redirect = state.referer_or(&headers, "/failed-jobs");
 
-        match db
-            .transaction::<_, (), DbErr>(|txn| {
-                let table_config = table_config.clone();
-                let ctx = ctx.clone();
-                Box::pin(async move {
-                    let failed_execution =
-                        query_builder::failed_executions::find_by_job_id(txn, &table_config, id)
-                            .await?;
-
-                    let retried = match failed_execution {
-                        Some(execution) => execution.retry(txn, &table_config, &ctx).await?,
-                        None => false,
-                    };
-                    if retried {
-                        Ok(())
-                    } else {
-                        Err(DbErr::Custom(format!(
-                            "Failed execution for job {id} not found"
-                        )))
-                    }
-                })
-            })
-            .await
-        {
-            Ok(_) => {
+        match admin::retry_failed(&state.ctx, id).await {
+            Ok(true) => {
                 info!("Retried failed job {}", id);
                 Self::redirect_back(&redirect)
             }
-            Err(e) if e.to_string().contains("not found") => {
-                info!("Failed job {} already gone: {}", id, e);
+            Ok(false) => {
+                info!("Failed job {} already gone", id);
                 Self::not_found_response()
             }
             Err(e) => {
@@ -213,44 +180,15 @@ impl ControlPlane {
         headers: HeaderMap,
         Path(id): Path<i64>,
     ) -> Response {
-        let db = match state.ctx.get_db().await {
-            Ok(db) => db,
-            Err(_) => return Self::error_response(),
-        };
-        let db = db.as_ref();
-        let table_config = state.ctx.table_config.clone();
         let redirect = state.referer_or(&headers, "/failed-jobs");
 
-        match db
-            .transaction::<_, Option<i64>, DbErr>(|txn| {
-                let table_config = table_config.clone();
-                Box::pin(async move {
-                    let failed_execution =
-                        query_builder::failed_executions::find_by_job_id(txn, &table_config, id)
-                            .await?;
-
-                    let (discarded, released) = match failed_execution {
-                        Some(execution) => execution.discard(txn, &table_config).await?,
-                        None => (false, None),
-                    };
-                    if discarded {
-                        Ok(released)
-                    } else {
-                        Err(DbErr::Custom(format!(
-                            "Failed execution for job {id} not found"
-                        )))
-                    }
-                })
-            })
-            .await
-        {
-            Ok(released) => {
-                crate::core::finish_released_batches(&state.ctx, db, released).await;
+        match admin::discard_failed(&state.ctx, id).await {
+            Ok(true) => {
                 info!("Deleted failed job {}", id);
                 Self::redirect_back(&redirect)
             }
-            Err(e) if e.to_string().contains("not found") => {
-                info!("Failed job {} already gone: {}", id, e);
+            Ok(false) => {
+                info!("Failed job {} already gone", id);
                 Self::not_found_response()
             }
             Err(e) => {
@@ -271,39 +209,10 @@ impl ControlPlane {
             Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
         };
 
-        let db = match state.ctx.get_db().await {
-            Ok(db) => db,
-            Err(_) => return Self::error_response(),
-        };
-        let db = db.as_ref();
-        let table_config = state.ctx.table_config.clone();
-        let ctx = state.ctx.clone();
         let redirect = state.referer_without_page_or(&headers, "/failed-jobs");
-        let class_name = pagination.class_name.clone();
-        let queue_name = pagination.queue_name.clone();
-        let error_like = pagination.error_like.clone();
+        let filter = failed_filter(&pagination, since, until);
 
-        match db
-            .transaction::<_, u64, DbErr>(|txn| {
-                let ctx = ctx.clone();
-                Box::pin(async move {
-                    let count = FailedExecutionEntity
-                        .retry_all(
-                            txn,
-                            &table_config,
-                            &ctx,
-                            class_name.as_deref(),
-                            queue_name.as_deref(),
-                            since,
-                            until,
-                            error_like.as_deref(),
-                        )
-                        .await?;
-                    Ok(count)
-                })
-            })
-            .await
-        {
+        match admin::retry_all_failed(&state.ctx, filter).await {
             Ok(count) => {
                 info!("Retried all {} failed jobs", count);
                 Self::redirect_back(&redirect)
@@ -326,37 +235,11 @@ impl ControlPlane {
             Err(msg) => return (StatusCode::BAD_REQUEST, msg).into_response(),
         };
 
-        let db = match state.ctx.get_db().await {
-            Ok(db) => db,
-            Err(_) => return Self::error_response(),
-        };
-        let db = db.as_ref();
-        let table_config = state.ctx.table_config.clone();
         let redirect = state.referer_without_page_or(&headers, "/failed-jobs");
-        let class_name = pagination.class_name.clone();
-        let queue_name = pagination.queue_name.clone();
-        let error_like = pagination.error_like.clone();
+        let filter = failed_filter(&pagination, since, until);
 
-        match db
-            .transaction::<_, (u64, Vec<i64>), DbErr>(|txn| {
-                Box::pin(async move {
-                    FailedExecutionEntity
-                        .discard_all(
-                            txn,
-                            &table_config,
-                            class_name.as_deref(),
-                            queue_name.as_deref(),
-                            since,
-                            until,
-                            error_like.as_deref(),
-                        )
-                        .await
-                })
-            })
-            .await
-        {
-            Ok((count, released)) => {
-                crate::core::finish_released_batches(&state.ctx, db, released).await;
+        match admin::discard_all_failed(&state.ctx, filter).await {
+            Ok(count) => {
                 info!("Discarded all {} failed jobs", count);
                 Self::redirect_back(&redirect)
             }
@@ -365,6 +248,20 @@ impl ControlPlane {
                 Self::error_response()
             }
         }
+    }
+}
+
+fn failed_filter(
+    pagination: &Pagination,
+    since: Option<chrono::NaiveDateTime>,
+    until: Option<chrono::NaiveDateTime>,
+) -> admin::FailedFilter {
+    admin::FailedFilter {
+        class_name: pagination.class_name.clone(),
+        queue_name: pagination.queue_name.clone(),
+        since,
+        until,
+        error_like: pagination.error_like.clone(),
     }
 }
 

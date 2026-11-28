@@ -1,4 +1,6 @@
 #[cfg(feature = "python")]
+mod admin;
+#[cfg(feature = "python")]
 mod batch;
 #[cfg(feature = "python")]
 mod batch_transaction;
