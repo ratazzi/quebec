@@ -1634,7 +1634,9 @@ impl AppContext {
             recurring_pause_probed_at: self.recurring_pause_probed_at.clone(),
             batches_state: self.batches_state.clone(),
             batches_probed_at: self.batches_probed_at.clone(),
-            deferred_batch_finishes: self.deferred_batch_finishes.clone(),
+            // Post-commit work belongs to the transaction that recorded it,
+            // in the parent; the child starts with none.
+            deferred_batch_finishes: Arc::new(std::sync::Mutex::new(Vec::new())),
             deferred_unblocks: Arc::new(std::sync::Mutex::new(Vec::new())),
             rate_limited_classes: self.rate_limited_classes.clone(),
             runtime_handle: Some(runtime_handle),
