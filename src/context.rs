@@ -638,6 +638,9 @@ pub struct AppContext {
     /// *all* attributes of static tasks, which resets `paused_at` — pausing
     /// only takes effect for Quebec's scheduler.
     pub recurring_pause: bool,
+    /// Config environment passed as `Quebec(url, env=...)`. `None` defers to
+    /// `QUEBEC_ENV` at the time a config is read; see [`Self::config_env`].
+    pub explicit_env: Option<String>,
     /// Runtime state of `recurring_pause`, shared across clones of this
     /// context: 0 unknown, 1 ready, 2 unavailable. See `ensure_recurring_pause`.
     pub recurring_pause_state: Arc<std::sync::atomic::AtomicU8>,
@@ -1415,6 +1418,7 @@ impl AppContext {
             experimental_queue_concurrency: HashMap::new(),
             experimental_global_priority: false,
             recurring_pause: false,
+            explicit_env: None,
             recurring_pause_state: Arc::new(std::sync::atomic::AtomicU8::new(0)),
             recurring_pause_probed_at: Arc::new(AtomicU64::new(0)),
             batches_state: Arc::new(std::sync::atomic::AtomicU8::new(0)),
@@ -1630,6 +1634,7 @@ impl AppContext {
             experimental_queue_concurrency: self.experimental_queue_concurrency.clone(),
             experimental_global_priority: self.experimental_global_priority,
             recurring_pause: self.recurring_pause,
+            explicit_env: self.explicit_env.clone(),
             recurring_pause_state: self.recurring_pause_state.clone(),
             recurring_pause_probed_at: self.recurring_pause_probed_at.clone(),
             batches_state: self.batches_state.clone(),
@@ -1758,6 +1763,14 @@ impl AppContext {
         if let Ok(mut pending) = self.deferred_batch_finishes.lock() {
             pending.push(batch_id);
         }
+    }
+
+    /// Environment for selecting a section of queue.yml or recurring.yml:
+    /// the `env` given to `Quebec()`, else `QUEBEC_ENV`.
+    pub fn config_env(&self) -> Option<String> {
+        self.explicit_env
+            .clone()
+            .or_else(|| std::env::var("QUEBEC_ENV").ok())
     }
 
     pub fn take_deferred_batch_finishes(&self) -> Vec<i64> {
