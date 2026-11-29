@@ -2363,11 +2363,13 @@ impl Execution {
     }
 
     fn post(&mut self, py: Python, exc: &Bound<'_, PyAny>, traceback: &str) {
-        let result = if !exc.is_instance_of::<PyException>() {
+        // `post(None, ...)` reports success. Any exception, including a
+        // `BaseException` such as `SystemExit`, failed the job.
+        let result = if exc.is_none() {
             Ok(self.job.clone())
         } else {
-            let Some(e) = exc.cast::<PyException>().ok() else {
-                error!("Failed to downcast exception");
+            let Some(e) = exc.cast::<PyBaseException>().ok() else {
+                error!("Execution.post expects None or an exception, got {}", exc);
                 return;
             };
 
@@ -2405,37 +2407,18 @@ impl Execution {
         });
     }
 
+    /// End this attempt and schedule the next one per `strategy`, as the
+    /// worker does for a matching `retry_on`: the retry is scheduled and the
+    /// claim released in the same transaction as finishing this attempt.
+    /// Out of attempts, the job fails with `exc`, as `post(exc, ...)` would.
     fn retry(
         &mut self,
         py: Python,
         strategy: RetryStrategy,
-        _exc: &Bound<'_, PyAny>,
+        exc: &Bound<'_, PyAny>,
     ) -> PyResult<()> {
         let job = self.job.clone();
         let exception_key = Runnable::strategy_exception_key(py, &strategy.exceptions)?;
-        let new_arguments =
-            crate::utils::increment_executions(job.arguments.as_deref(), Some(&exception_key));
-
-        let jid = job.active_job_id.clone().unwrap_or_default();
-        let supervised = self
-            .ctx
-            .supervisor_pid
-            .load(std::sync::atomic::Ordering::Relaxed)
-            != 0;
-        let span = tracing::info_span!(
-            "runner",
-            queue = job.queue_name,
-            jid = jid,
-            tid = tracing::field::Empty,
-            pid = tracing::field::Empty,
-        );
-        if supervised {
-            span.record("pid", std::process::id());
-        } else {
-            span.record("tid", self.tid.clone());
-        }
-        let _enter = span.enter();
-
         let exception_count =
             crate::utils::get_exception_executions(job.arguments.as_deref(), &exception_key);
         if i64::from(exception_count) + 1 >= strategy.attempts {
@@ -2445,51 +2428,42 @@ impl Execution {
                 exception_count + 1,
                 exception_key
             );
+            self.post(py, exc, "");
             return Ok(());
         }
-        let scheduled_at = strategy.next_attempt_at(py, i64::from(exception_count) + 1)?;
+        // A custom `wait` that raises fails the job with its error, as the
+        // worker's `retry_on` does (`fail_with_error`).
+        let scheduled_at = match strategy.next_attempt_at(py, i64::from(exception_count) + 1) {
+            Ok(at) => at,
+            Err(wait_error) => {
+                self.post(py, wait_error.value(py).as_any(), "");
+                return Ok(());
+            }
+        };
+        warn!(
+            "Attempt {} scheduled due to `{}' on {:?}",
+            format!("#{}", exception_count + 1).bright_purple(),
+            exception_key,
+            scheduled_at
+        );
+        self.retry_info = Some(RetryInfo {
+            scheduled_at,
+            arguments: crate::utils::increment_executions(
+                job.arguments.as_deref(),
+                Some(&exception_key),
+            ),
+        });
 
         py.detach(|| {
-            let retry_future = async {
-                warn!(
-                    "Attempt {} scheduled due to `{}' on {:?}",
-                    format!("#{}", exception_count + 1).bright_purple(),
-                    exception_key,
-                    scheduled_at
-                );
-
-                let db = self
-                    .ctx
-                    .get_db()
-                    .await
-                    .map_err(sea_orm::TransactionError::Connection)?;
-                let ctx = self.ctx.clone();
-                db.transaction::<_, (), DbErr>(|txn| {
-                    let ctx = ctx.clone();
-                    let job = job.clone();
-                    let new_arguments = new_arguments.clone();
-
-                    Box::pin(async move {
-                        Self::schedule_retry_job(txn, &ctx, &job, scheduled_at, &new_arguments)
-                            .await
-                    })
-                })
-                .await
-            }
-            .instrument(span.clone());
-
-            let job = self.ctx.get_runtime_handle().map_or_else(
-                || {
-                    Err(sea_orm::TransactionError::Connection(DbErr::Custom(
-                        "Runtime handle unavailable".into(),
-                    )))
-                },
-                |h| h.block_on(retry_future),
-            );
-
-            if job.is_err() {
-                error!("Job failed to schedule: {:?}", job.err());
-            }
+            let Some(handle) = self.ctx.get_runtime_handle() else {
+                error!("Tokio runtime handle not initialized; cannot retry job");
+                return;
+            };
+            handle.block_on(async move {
+                if let Err(e) = self.after_executed(Ok(job)).await {
+                    error!("Job failed to schedule: {:?}", e);
+                }
+            });
         });
 
         Ok(())

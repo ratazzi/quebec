@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 import quebec
 from sqlalchemy import text
 
@@ -117,3 +118,75 @@ def test_after_executed_retry_treats_missing_claim_as_committed(
     assert db_assert.count_claimed_executions() == 0
     assert db_assert.count_failed_executions() == 0
     assert qc._ledger_state(claimed_id) is None
+
+
+@pytest.mark.parametrize("error", [SystemExit(3), KeyboardInterrupt()])
+def test_post_records_a_base_exception_as_a_failure(
+    qc_with_sqlalchemy, db_assert, error
+) -> None:
+    """Only `post(None, ...)` means success: an interpreter-level exception
+    that is not an `Exception` still failed the job."""
+    qc = qc_with_sqlalchemy["qc"]
+    qc.register_job(ExecutingJob)
+    enqueued = ExecutingJob.perform_later(qc, "base-exception", status="queued")
+    execution = qc.drain_one()
+
+    execution.post(error, "")
+
+    assert not db_assert.job_is_finished(enqueued.id)
+    assert db_assert.count_claimed_executions() == 0
+
+
+def test_retry_finishes_the_claim_and_schedules_the_next_attempt(
+    qc_with_sqlalchemy, db_assert
+) -> None:
+    """`Execution.retry` ends this attempt like the worker's own retry path:
+    the claim goes away with the retry scheduled, in one step."""
+    qc = qc_with_sqlalchemy["qc"]
+    qc.register_job(ExecutingJob)
+    enqueued = ExecutingJob.perform_later(qc, "manual-retry", status="queued")
+    execution = qc.drain_one()
+    strategy = quebec.RetryStrategy((ValueError,), wait=60, attempts=3)
+
+    execution.retry(strategy, ValueError("try again"))
+
+    assert db_assert.job_is_finished(enqueued.id)
+    assert db_assert.count_claimed_executions() == 0
+    assert db_assert.count_scheduled_executions() == 1
+    assert db_assert.count_failed_executions() == 0
+
+
+def test_retry_out_of_attempts_fails_the_job(qc_with_sqlalchemy, db_assert) -> None:
+    qc = qc_with_sqlalchemy["qc"]
+    qc.register_job(ExecutingJob)
+    enqueued = ExecutingJob.perform_later(qc, "manual-retry", status="queued")
+    execution = qc.drain_one()
+    strategy = quebec.RetryStrategy((ValueError,), wait=60, attempts=1)
+
+    execution.retry(strategy, ValueError("no attempts left"))
+
+    assert not db_assert.job_is_finished(enqueued.id)
+    assert db_assert.count_claimed_executions() == 0
+    assert db_assert.count_scheduled_executions() == 0
+    assert db_assert.count_failed_executions() == 1
+
+
+def test_retry_with_a_failing_wait_fails_the_job(qc_with_sqlalchemy, db_assert) -> None:
+    """A custom `wait` that raises fails the job, as the worker's own
+    `retry_on` does, instead of leaving the claim behind."""
+    qc = qc_with_sqlalchemy["qc"]
+    qc.register_job(ExecutingJob)
+    enqueued = ExecutingJob.perform_later(qc, "manual-retry", status="queued")
+    execution = qc.drain_one()
+
+    def wait(attempt):
+        raise RuntimeError("no delay for you")
+
+    strategy = quebec.RetryStrategy((ValueError,), wait=wait, attempts=3)
+
+    execution.retry(strategy, ValueError("try again"))
+
+    assert not db_assert.job_is_finished(enqueued.id)
+    assert db_assert.count_claimed_executions() == 0
+    assert db_assert.count_scheduled_executions() == 0
+    assert db_assert.count_failed_executions() == 1
