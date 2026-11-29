@@ -1922,7 +1922,10 @@ impl PyQuebec {
             &self.worker.start_handlers,
             &self.worker.stop_handlers,
         ] {
-            handlers.write().unwrap_or_else(|e| e.into_inner()).clear();
+            // Take the list out and drop it after the lock is released: a
+            // handler's `__del__` may run here and use the list again.
+            let taken = std::mem::take(&mut *handlers.write().unwrap_or_else(|e| e.into_inner()));
+            drop(taken);
         }
         Ok(())
     }

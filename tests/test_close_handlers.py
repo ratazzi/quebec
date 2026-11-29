@@ -9,6 +9,8 @@ import weakref
 
 import quebec
 
+MARKS = ("finalized", "closed")
+
 
 class Handler:
     def __call__(self, *args) -> None:
@@ -60,3 +62,38 @@ def test_a_stop_handler_can_close_the_instance(db_url, test_prefix) -> None:
     )
     assert result.returncode == 0, result.stderr
     assert "closed" in result.stdout
+
+
+def test_a_handler_finalizer_can_use_the_instance(db_url, test_prefix) -> None:
+    """Releasing the handlers in `close()` may run their finalizers, which
+    must be free to use the handler lists again."""
+    script = textwrap.dedent(
+        """
+        import sys
+        import quebec
+
+        qc = quebec.Quebec(sys.argv[1], table_name_prefix=sys.argv[2])
+
+        class Handler:
+            def __call__(self):
+                pass
+
+            def __del__(self):
+                qc.invoke_stop_handlers()
+                print("finalized", flush=True)
+
+        qc.on_stop(Handler())
+        qc.close()
+        print("closed")
+        """
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, db_url, test_prefix],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    marks = [line for line in result.stdout.splitlines() if line in MARKS]
+    assert marks == ["finalized", "closed"]
