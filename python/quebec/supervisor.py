@@ -99,13 +99,14 @@ class _SlotState:
 
 def _system_exit_code(exc: SystemExit) -> int:
     """The process status the interpreter gives `sys.exit(code)`: None is
-    success, an int is used as is, and anything else (a message) is printed
-    to stderr and means failure."""
+    success, an int keeps its low 8 bits (as the OS does, so `os._exit`
+    never overflows), and anything else (a message) is printed to stderr
+    and means failure."""
     code = exc.code
     if code is None:
         return 0
     if isinstance(code, int):
-        return int(code)
+        return int(code) & 0xFF
     try:
         print(code, file=sys.stderr)
     except BaseException:
@@ -1066,7 +1067,13 @@ class Supervisor:
                     raise ValueError(f"unknown role {role!r}")
                 os._exit(0)
             except SystemExit as e:
-                os._exit(_system_exit_code(e))
+                # Nothing may get past here into the code inherited from the
+                # parent: whatever goes wrong, the child exits.
+                try:
+                    code = _system_exit_code(e)
+                except BaseException:
+                    code = 1
+                os._exit(code)
             except BaseException:
                 try:
                     logger.exception("Child (%s, %d) crashed", role, index)

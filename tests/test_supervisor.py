@@ -248,7 +248,16 @@ class TestSupervisorExitStatus:
 class TestSupervisorChildExit:
     @pytest.mark.parametrize(
         ("code", "expected"),
-        [(None, 0), (0, 0), (3, 3), ("fatal: bad config", 1), (False, 0)],
+        [
+            (None, 0),
+            (0, 0),
+            (3, 3),
+            ("fatal: bad config", 1),
+            (False, 0),
+            (1 << 40, 0),
+            (-1, 255),
+            (257, 1),
+        ],
     )
     def test_system_exit_code_matches_python(self, code, expected):
         """A child ends with the status the interpreter itself would give
