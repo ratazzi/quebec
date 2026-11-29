@@ -746,12 +746,13 @@ fn hist_bucket(kb: u64) -> usize {
     }
 }
 
-/// Upper bound (KiB) of a histogram bucket.
+/// Largest value (KiB) a histogram bucket holds: bucket `b` holds values
+/// with `b` significant bits, `2^(b-1)..=2^b - 1`.
 fn hist_upper_kb(bucket: usize) -> u64 {
     if bucket == 0 {
         0
     } else {
-        1u64 << bucket
+        u64::MAX >> (u64::BITS as usize - bucket)
     }
 }
 
@@ -799,7 +800,8 @@ impl ClassStats {
     }
 
     /// Approximate percentile of single-job RSS peak deltas from the log2 histogram: the
-    /// upper bound of the bucket containing the `q`-th sample (0.0..=1.0).
+    /// largest value of the bucket containing the `q`-th sample (0.0..=1.0), capped at
+    /// the largest sample seen.
     pub fn rss_peak_delta_kb_percentile(&self, q: f64) -> Option<u64> {
         let total: u64 = self.rss_peak_delta_kb_hist.iter().sum();
         if total == 0 {
@@ -807,13 +809,19 @@ impl ClassStats {
         }
         let target = ((total as f64) * q.clamp(0.0, 1.0)).ceil().max(1.0) as u64;
         let mut seen = 0u64;
-        for (bucket, n) in self.rss_peak_delta_kb_hist.iter().enumerate() {
+        let mut bucket = HIST_BUCKETS - 1;
+        for (index, n) in self.rss_peak_delta_kb_hist.iter().enumerate() {
             seen += n;
             if seen >= target {
-                return Some(hist_upper_kb(bucket));
+                bucket = index;
+                break;
             }
         }
-        Some(hist_upper_kb(HIST_BUCKETS - 1))
+        // The top bucket is open-ended: everything at or above its floor.
+        if bucket == HIST_BUCKETS - 1 {
+            return Some(self.rss_peak_delta_kb_max);
+        }
+        Some(hist_upper_kb(bucket).min(self.rss_peak_delta_kb_max))
     }
 }
 
@@ -1093,5 +1101,27 @@ mod tests {
         let snapshot = aggregator.snapshot(true);
         assert_eq!(snapshot.len(), 1);
         assert!(aggregator.snapshot(false).is_empty());
+    }
+
+    #[test]
+    fn percentiles_never_exceed_the_largest_sample() {
+        let aggregator = Aggregator::default();
+        for (jid, kb) in [("jid-1", 4096), ("jid-2", 1000)] {
+            aggregator.observe(&JobObservation {
+                class: "PowerOfTwoJob",
+                jid,
+                ok: true,
+                duration_ms: 1.0,
+                minor_faults: None,
+                rss_peak_delta_kb: Some(kb),
+            });
+        }
+
+        let (_, stats) = aggregator.snapshot(false).pop().expect("one class");
+        // 1000 KiB lies in [512, 1023]; 4096 KiB is a power of two and must
+        // not report its bucket's exclusive bound, 8192.
+        assert_eq!(stats.rss_peak_delta_kb_percentile(0.5), Some(1023));
+        assert_eq!(stats.rss_peak_delta_kb_percentile(0.95), Some(4096));
+        assert_eq!(stats.rss_peak_delta_kb_max(), Some(4096));
     }
 }
