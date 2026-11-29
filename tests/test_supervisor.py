@@ -12,7 +12,9 @@ runtimes + fork is fragile, and the individual pieces are covered below.
 from __future__ import annotations
 
 import os
+import signal
 import socket
+import subprocess
 
 import pytest
 from sqlalchemy import text
@@ -26,6 +28,7 @@ from quebec.supervisor import (
     _ExitStatus,
     _SlotState,
     _decode_status,
+    _system_exit_code,
 )
 
 from .helpers import insert_returning_id
@@ -240,6 +243,49 @@ class TestSupervisorExitStatus:
 
         assert sup._slots[(ROLE_WORKER, 0)].disabled is True
         assert spawned == []
+
+
+class TestSupervisorChildExit:
+    @pytest.mark.parametrize(
+        ("code", "expected"),
+        [
+            (None, 0),
+            (0, 0),
+            (3, 3),
+            ("fatal: bad config", 1),
+            (False, 0),
+            (1 << 40, 0),
+            (-1, 255),
+            (257, 1),
+        ],
+    )
+    def test_system_exit_code_matches_python(self, code, expected):
+        """A child ends with the status the interpreter itself would give
+        `sys.exit(code)`: a message means failure."""
+        assert _system_exit_code(SystemExit(code)) == expected
+
+    def test_system_exit_code_survives_an_unwritable_stderr(self, monkeypatch):
+        """The child calls os._exit with this status; failing to print the
+        message must not raise past it into the supervisor's own cleanup."""
+        stderr = open(os.devnull, "w")
+        stderr.close()
+        monkeypatch.setattr("sys.stderr", stderr)
+
+        assert _system_exit_code(SystemExit("bad")) == 1
+
+    def test_kill_children_reclaims_a_child_that_is_already_gone(self, qc):
+        done = subprocess.Popen(["true"])
+        done.wait()  # Reaped: signalling its pid now raises ProcessLookupError.
+        sup = Supervisor(qc, {ROLE_WORKER: 1})
+        info = _ChildInfo(role=ROLE_WORKER, index=0, pid=done.pid)
+        sup._children[done.pid] = info
+        swept = []
+        sup._fail_claimed_for_pid = lambda pid, info, *rest: swept.append(pid)
+
+        sup._kill_children([done.pid], signal.SIGTERM, "SIGTERM")
+
+        assert done.pid not in sup._children
+        assert swept == [done.pid]
 
 
 class TestApplyConfig:

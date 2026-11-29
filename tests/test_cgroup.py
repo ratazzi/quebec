@@ -1812,6 +1812,25 @@ class TestRuntimeAdjust:
         assert new.memory_swap_max == 0  # unchanged unless told otherwise
         assert new.memory_oom_group is True
 
+    def test_supervisor_adjust_clear_drops_the_defaults_it_brought(self):
+        """Clearing memory_max undoes the swap cap and oom.group that came
+        with it as defaults; only explicitly set companions stay."""
+        sup, _qc = make_supervisor(
+            EnabledNoopCgroup("t"), plan={ROLE_WORKER: 1}, limits={}
+        )
+        limited = sup.adjust_slot_limit(ROLE_WORKER, 0, memory_max="1GiB")
+        assert (limited.memory_swap_max, limited.memory_oom_group) == (0, True)
+
+        new = sup.adjust_slot_limit(ROLE_WORKER, 0, memory_max=None)
+
+        assert new.memory_max == cgroup.UNLIMITED
+        assert new.memory_swap_max == cgroup.UNLIMITED
+        assert new.memory_oom_group is False, "oom.group is written back to 0"
+        assert not new.must_enforce()
+
+        again = sup.adjust_slot_limit(ROLE_WORKER, 0, memory_max="2GiB")
+        assert (again.memory_swap_max, again.memory_oom_group) == (0, True)
+
     def test_supervisor_adjust_clear_oom_group_resets_to_default(self):
         sup, _qc = make_supervisor(EnabledNoopCgroup("t"), plan={ROLE_WORKER: 1})
         sup._slot_limits[(ROLE_WORKER, 0)] = Limits(

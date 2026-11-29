@@ -97,6 +97,23 @@ class _SlotState:
     disabled: bool = False
 
 
+def _system_exit_code(exc: SystemExit) -> int:
+    """The process status the interpreter gives `sys.exit(code)`: None is
+    success, an int keeps its low 8 bits (as the OS does, so `os._exit`
+    never overflows), and anything else (a message) is printed to stderr
+    and means failure."""
+    code = exc.code
+    if code is None:
+        return 0
+    if isinstance(code, int):
+        return int(code) & 0xFF
+    try:
+        print(code, file=sys.stderr)
+    except BaseException:
+        pass  # The status matters more than the message: never skip the exit.
+    return 1
+
+
 def _decode_status(status: int) -> _ExitStatus:
     if os.WIFEXITED(status):
         return _ExitStatus(
@@ -635,17 +652,26 @@ class Supervisor:
 
         # Companion defaults, mirroring limits_from_config: only a real byte
         # count implies them, and only when the caller did not override them.
+        # A companion still at its default follows memory_max both ways.
         if isinstance(memory_max, int):
-            if "memory_swap_max" not in provided and memory_swap_max is None:
+            if "memory_swap_max" not in provided and (
+                memory_swap_max is None or swap_defaulted
+            ):
                 memory_swap_max = 0
                 swap_defaulted = True
-            if (
-                "memory_oom_group" not in provided
-                and memory_oom_group is None
-                and not reset_oom_group
+            if "memory_oom_group" not in provided and (
+                (memory_oom_group is None and not reset_oom_group)
+                or oom_group_defaulted
             ):
                 memory_oom_group = True
                 oom_group_defaulted = True
+        elif "memory_max" in provided:
+            # Clearing the ceiling takes back the defaults it brought in,
+            # writing the kernel's own values; explicitly set ones stay.
+            if swap_defaulted:
+                memory_swap_max = UNLIMITED
+            if oom_group_defaulted:
+                memory_oom_group = False
 
         new = Limits(
             memory_max=memory_max,
@@ -1041,11 +1067,18 @@ class Supervisor:
                     raise ValueError(f"unknown role {role!r}")
                 os._exit(0)
             except SystemExit as e:
-                code = e.code if isinstance(e.code, int) else 0
+                # Nothing may get past here into the code inherited from the
+                # parent: whatever goes wrong, the child exits.
+                try:
+                    code = _system_exit_code(e)
+                except BaseException:
+                    code = 1
                 os._exit(code)
             except BaseException:
-                logger.exception("Child (%s, %d) crashed", role, index)
-                os._exit(1)
+                try:
+                    logger.exception("Child (%s, %d) crashed", role, index)
+                finally:
+                    os._exit(1)
         else:
             # --- parent ---
             os.close(barrier_r)
@@ -1432,7 +1465,8 @@ class Supervisor:
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
-                pass
+                # Reaped elsewhere, so the wait loop below never sees it.
+                self._reclaim_child(pid, self._children.pop(pid, None), None)
 
         while self._children:
             pid, status = self._reap_one(block=True)
@@ -1446,7 +1480,9 @@ class Supervisor:
             try:
                 os.kill(pid, sig)
             except ProcessLookupError:
-                self._children.pop(pid, None)
+                # Already gone, and no exit status left to read: still sweep
+                # its claims and cgroup like any other reaped child.
+                self._reclaim_child(pid, self._children.pop(pid, None), None)
 
     def _reap_until(self, *, deadline: float) -> None:
         while self._children and time.monotonic() < deadline:
