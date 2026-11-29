@@ -4427,9 +4427,11 @@ impl Worker {
                         "Failed to release claimed execution {} (job {}) on shutdown: {:?}; leaving it claimed for recovery",
                         execution_id, job_id, e
                     );
-                    // Still claimed and never started: record it as such again.
-                    self.ctx
-                        .ledger_set(execution_id, crate::context::ClaimState::Dispatched);
+                    // Do not restore `Dispatched`: an error does not prove the
+                    // requeue rolled back (a lost commit ack leaves the job
+                    // ready for another worker), so the old handle must stay
+                    // unable to `begin()`. A claim that really survived is
+                    // reclaimed by the orphan sweep like any missing-entry row.
                 }
             }
         }
