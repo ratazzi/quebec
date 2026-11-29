@@ -270,3 +270,38 @@ def test_dispatcher_sweep_repairs_stale_row(env) -> None:
     )
     assert batch.succeeded
     assert _count(env, "jobs", "WHERE class_name = 'OnFinish'") == 1
+
+
+class BrokenOnFinish(quebec.BaseClass):
+    def after_enqueue(self) -> None:
+        raise RuntimeError("broken callback")
+
+    def perform(self) -> None:
+        pass
+
+
+def test_sweep_of_stale_rows_skips_a_batch_whose_callback_fails(env) -> None:
+    """One batch whose callback cannot be enqueued must not stop the sweep
+    from repairing the others, as in the started-batches step."""
+    qc = env["qc"]
+    qc.register_job(BrokenOnFinish)
+    with qc.batch(on_finish=BrokenOnFinish) as bad:
+        bad_job = Member.perform_later(qc)
+    with qc.batch(on_finish=OnFinish) as good:
+        good_job = Member.perform_later(qc)
+    assert bad.id < good.id  # The sweep reaches the broken batch first.
+
+    _exec(
+        env,
+        "UPDATE {p}_jobs SET finished_at = :now WHERE id IN (:bad, :good)",
+        now=_past(0),
+        bad=bad_job.id,
+        good=good_job.id,
+    )
+    _exec(env, "DELETE FROM {p}_ready_executions")
+
+    stats = qc.sweep_stalled_batches()
+    assert stats["stale_executions"] == 2
+    assert good.reload().succeeded
+    assert _count(env, "jobs", "WHERE class_name = 'OnFinish'") == 1
+    assert not bad.reload().finished  # Left for a later pass.
