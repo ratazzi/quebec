@@ -439,6 +439,29 @@ impl AsgiRequest {
     }
 }
 
+/// Load the job and its registered class for a claimed row and wrap them in
+/// an `Execution`, as `drain_one` hands out.
+async fn execution_for_claim(
+    ctx: &Arc<AppContext>,
+    claimed: crate::entities::quebec_claimed_executions::Model,
+) -> PyResult<Execution> {
+    let db = ctx
+        .get_db()
+        .await
+        .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
+    let job =
+        crate::query_builder::jobs::find_by_id(db.as_ref(), &ctx.table_config, claimed.job_id)
+            .await
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?
+            .ok_or_else(|| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Job record not found")
+            })?;
+    let runnable = Python::attach(|_py| ctx.get_runnable(&job.class_name)).map_err(|e| {
+        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("Job handler not found: {e}"))
+    })?;
+    Ok(Execution::new(ctx.clone(), claimed, job, runnable))
+}
+
 #[pyclass(name = "Quebec", subclass, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PyQuebec {
@@ -1329,29 +1352,13 @@ impl PyQuebec {
                         "No ready job to claim: {e}"
                     ))
                 })?;
-
-                let db = ctx.get_db().await.map_err(|e| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string())
-                })?;
-                let job = crate::query_builder::jobs::find_by_id(
-                    db.as_ref(),
-                    &ctx.table_config,
-                    claimed.job_id,
-                )
-                .await
-                .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?
-                .ok_or_else(|| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Job record not found")
-                })?;
-
-                let runnable =
-                    Python::attach(|_py| ctx.get_runnable(&job.class_name)).map_err(|e| {
-                        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                            "Job handler not found: {e}"
-                        ))
-                    })?;
-
-                Ok(Execution::new(ctx, claimed, job, runnable))
+                // As in `drain_batch`: without an Execution to own it, the
+                // Dispatched entry `claim_job` recorded must not linger.
+                let execution = execution_for_claim(&ctx, claimed.clone()).await;
+                if execution.is_err() {
+                    ctx.ledger_remove(claimed.id);
+                }
+                execution
             })
         })
     }

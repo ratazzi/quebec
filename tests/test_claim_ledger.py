@@ -20,11 +20,14 @@ empty. These tests pin those transitions deterministically.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, wait
+
+import pytest
 import quebec
 from sqlalchemy import text
 from sqlalchemy.orm import sessionmaker
 
-from .helpers import create_database_engine, insert_returning_id
+from .helpers import create_database_engine, insert_returning_id, wait_until
 
 
 def _claimed_id(session, prefix: str, job_id: int) -> int:
@@ -170,6 +173,133 @@ def test_claim_sets_dispatched(qc_with_sqlalchemy, db_assert):
 
     assert qc._ledger_state(claimed_id) == 0
     del execution
+
+
+def test_drain_one_records_the_claim_as_dispatched(qc_with_sqlalchemy, db_assert):
+    """`drain_one` claims through `claim_job`, which must record the claim
+    like `drain_batch`, or a graceful shutdown leaves it claimed instead of
+    handing it back."""
+    ctx = qc_with_sqlalchemy
+    qc = ctx["qc"]
+    session = ctx["session"]
+    prefix = ctx["prefix"]
+
+    qc.register_job(_IdleJob)
+    qc.register_worker_process()
+
+    enqueued = _IdleJob.perform_later(qc)
+    execution = qc.drain_one()  # Held: dropping it clears the entry.
+
+    session.expire_all()
+    claimed_id = _claimed_id(session, prefix, enqueued.id)
+    assert qc._ledger_state(claimed_id) == 0
+
+    execution.perform()
+    assert qc._ledger_state(claimed_id) is None
+
+
+class _CountingJob(quebec.ActiveJob):
+    runs = 0
+
+    def perform(self, *args, **kwargs):
+        type(self).runs += 1
+
+
+def test_released_execution_does_not_perform(qc_with_sqlalchemy, db_assert):
+    """Once a graceful shutdown has handed a Dispatched claim back to ready,
+    another worker may take it: the Execution still held from `drain_one`
+    must not run it as well."""
+    ctx = qc_with_sqlalchemy
+    qc = ctx["qc"]
+    session = ctx["session"]
+    _CountingJob.runs = 0
+    qc.register_job(_CountingJob)
+    process_id = qc.register_worker_process()
+
+    _CountingJob.perform_later(qc)
+    execution = qc.drain_one()
+    assert qc.release_claimed_for_shutdown(process_id) == 1
+
+    with pytest.raises(RuntimeError, match="no longer held"):
+        execution.perform()
+
+    assert _CountingJob.runs == 0
+    session.expire_all()
+    assert db_assert.count_ready_executions() == 1
+    assert db_assert.count_failed_executions() == 0
+
+
+def test_perform_and_shutdown_release_do_not_both_take_a_claim(
+    qc_with_sqlalchemy, db_assert
+):
+    """Shutdown read the claim as Dispatched, then waits on the database to
+    hand it back; a held Execution performing meanwhile must not run a job
+    that shutdown is about to requeue for another worker."""
+    ctx = qc_with_sqlalchemy
+    if not ctx["db_url"].startswith("postgresql"):
+        pytest.skip("needs a row lock that blocks the release mid-way")
+    qc = ctx["qc"]
+    session = ctx["session"]
+    prefix = ctx["prefix"]
+    _CountingJob.runs = 0
+    qc.register_job(_CountingJob)
+    process_id = qc.register_worker_process()
+    enqueued = _CountingJob.perform_later(qc)
+    execution = qc.drain_one()
+    claimed_id = _claimed_id(session, prefix, enqueued.id)
+    session.rollback()
+
+    def lock_waiters():
+        with ctx["engine"].connect() as conn:
+            return conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                )
+            ).scalar()
+
+    pool = ThreadPoolExecutor(max_workers=2)
+    try:
+        with ctx["engine"].connect() as blocker:
+            transaction = blocker.begin()
+            blocker.execute(
+                text(
+                    f"SELECT id FROM {prefix}_claimed_executions WHERE id = :id FOR UPDATE"
+                ),
+                {"id": claimed_id},
+            )
+            release = pool.submit(qc.release_claimed_for_shutdown, process_id)
+            wait_until(lambda: lock_waiters() >= 1, timeout=10)
+            perform = pool.submit(execution.perform)
+            wait([perform], timeout=2)  # Give perform its chance to run.
+            transaction.rollback()
+        assert release.result(timeout=10) == 1
+        with pytest.raises(RuntimeError, match="no longer held"):
+            perform.result(timeout=10)
+    finally:
+        pool.shutdown(wait=True)
+
+    assert _CountingJob.runs == 0
+    session.expire_all()
+    assert db_assert.count_ready_executions() == 1
+
+
+def test_drain_one_clears_the_ledger_when_it_cannot_build_the_execution(
+    qc_with_sqlalchemy,
+):
+    ctx = qc_with_sqlalchemy
+    qc = ctx["qc"]
+    qc.register_job(_IdleJob)
+    enqueued = _IdleJob.perform_later(qc)
+    # Another instance that never registered the class claims it.
+    other = quebec.Quebec(ctx["db_url"], table_name_prefix=ctx["prefix"])
+    try:
+        with pytest.raises(RuntimeError, match="handler not found"):
+            other.drain_one()
+        claimed_id = _claimed_id(ctx["session"], ctx["prefix"], enqueued.id)
+        assert other._ledger_state(claimed_id) is None
+    finally:
+        other.close()
 
 
 def test_perform_removes_from_ledger(qc_with_sqlalchemy, db_assert):
