@@ -162,6 +162,26 @@ impl Default for TableConfig {
 }
 
 impl TableConfig {
+    /// Check that the table names work unquoted. Most statements quote them,
+    /// but many hand-written ones (semaphores, maintenance, the control
+    /// plane) do not, so a name that needs quoting breaks those at runtime.
+    /// Allowed: ASCII letters, digits and `_`, not starting with a digit;
+    /// on PostgreSQL no upper case, which unquoted names fold away.
+    pub fn check_plain_names(&self, postgres: bool) -> Result<(), String> {
+        let name = &self.jobs;
+        let plain = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !(postgres && name.chars().any(|c| c.is_ascii_uppercase()));
+        if plain {
+            return Ok(());
+        }
+        let case = if postgres { "lower-case " } else { "" };
+        Err(format!(
+            "table_name_prefix must give plain table names (such as {name:?} here): \
+             use {case}ASCII letters, digits and underscores, not starting with a digit"
+        ))
+    }
+
     pub fn with_prefix(prefix: &str) -> Self {
         // Strip trailing underscore to avoid double underscores (e.g., "hive_" -> "hive__jobs")
         let prefix = prefix.trim_end_matches('_');

@@ -1161,6 +1161,9 @@ impl PyQuebec {
                 "worker_threads must be >= 1",
             ));
         }
+        _ctx.table_config
+            .check_plain_names(dsn.is_postgres())
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
 
         // Bind the runtime handle so other parts can reuse the single runtime
         _ctx.set_runtime_handle(rt.handle().clone());
