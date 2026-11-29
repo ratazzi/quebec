@@ -93,6 +93,17 @@ fn has_explicit_duration(kwargs: Option<&Bound<'_, PyDict>>, key: &str) -> bool 
             .is_some()
 }
 
+fn has_explicit_bool(kwargs: Option<&Bound<'_, PyDict>>, key: &str) -> bool {
+    kwargs
+        .and_then(|values| values.get_item(key).ok().flatten())
+        .and_then(|value| value.extract::<bool>().ok())
+        .is_some()
+        || std::env::var(config_env_key(key))
+            .ok()
+            .and_then(|value| crate::context::parse_bool_env(&value))
+            .is_some()
+}
+
 fn has_explicit_u64(kwargs: Option<&Bound<'_, PyDict>>, key: &str) -> bool {
     kwargs
         .and_then(|values| values.get_item(key).ok().flatten())
@@ -220,7 +231,10 @@ fn apply_worker_cfg_to(
     ctx: &mut AppContext,
     worker_cfg: &crate::config::WorkerConfig,
 ) -> PyResult<()> {
-    if let Some(threads) = worker_cfg.threads {
+    if let Some(threads) = worker_cfg
+        .threads
+        .filter(|_| !ctx.has_explicit_worker_threads)
+    {
         if threads == 0 {
             return Err(pyo3::exceptions::PyValueError::new_err(
                 "worker threads must be >= 1",
@@ -229,22 +243,30 @@ fn apply_worker_cfg_to(
         ctx.worker_threads = threads as u64;
     }
     if let Some(polling_interval) = worker_cfg.polling_interval {
-        ctx.worker_polling_interval =
-            secs_to_duration("worker polling_interval", polling_interval)?;
+        let polling_interval = secs_to_duration("worker_polling_interval", polling_interval)?;
+        if !ctx.has_explicit_worker_polling {
+            ctx.worker_polling_interval = polling_interval;
+        }
     }
+    // An entry's own threshold overrides code and env (see the README);
+    // without one it gets the code/env value, never a sibling entry's.
     match worker_cfg.recycle_threshold() {
-        // Absent: leave whatever the constructor/env set.
-        crate::config::RecycleThreshold::Inherit => {}
+        crate::config::RecycleThreshold::Inherit => {
+            ctx.worker_max_rss_bytes = ctx.base_worker_max_rss_bytes;
+        }
         crate::config::RecycleThreshold::Disabled => ctx.worker_max_rss_bytes = None,
         crate::config::RecycleThreshold::Bytes(bytes) => ctx.worker_max_rss_bytes = Some(bytes),
-        crate::config::RecycleThreshold::Invalid => warn!(
-            "queue.yml memory_recycle_at: cannot parse {:?}; ignoring this field",
-            worker_cfg
-                .memory_recycle_at
-                .as_ref()
-                .map(|s| s.as_str())
-                .unwrap_or("")
-        ),
+        crate::config::RecycleThreshold::Invalid => {
+            warn!(
+                "queue.yml memory_recycle_at: cannot parse {:?}; ignoring this field",
+                worker_cfg
+                    .memory_recycle_at
+                    .as_ref()
+                    .map(|s| s.as_str())
+                    .unwrap_or("")
+            );
+            ctx.worker_max_rss_bytes = ctx.base_worker_max_rss_bytes;
+        }
     }
     if worker_cfg.queues.is_some() {
         ctx.worker_queues = worker_cfg.queues.clone();
@@ -278,7 +300,9 @@ fn apply_dispatcher_cfg_to(
         }
     }
     if let Some(enabled) = dispatcher_cfg.concurrency_maintenance {
-        ctx.dispatcher_concurrency_maintenance = enabled;
+        if !ctx.has_explicit_dispatcher_concurrency_maintenance {
+            ctx.dispatcher_concurrency_maintenance = enabled;
+        }
     }
     if let Some(enabled) = dispatcher_cfg.batch_maintenance {
         ctx.dispatcher_batch_maintenance = enabled;
@@ -1193,6 +1217,11 @@ impl PyQuebec {
         _ctx.has_explicit_dispatcher_polling = has_explicit_dispatcher_polling;
         _ctx.has_explicit_dispatcher_batch_size = has_explicit_dispatcher_batch_size;
         _ctx.has_explicit_dispatcher_maintenance = has_explicit_dispatcher_maintenance;
+        _ctx.has_explicit_dispatcher_concurrency_maintenance =
+            has_explicit_bool(kwargs, "dispatcher_concurrency_maintenance");
+        _ctx.has_explicit_worker_threads = has_explicit_threads;
+        _ctx.has_explicit_worker_polling = has_explicit_polling;
+        _ctx.base_worker_max_rss_bytes = _ctx.worker_max_rss_bytes;
 
         if _ctx.worker_threads == 0 {
             return Err(pyo3::exceptions::PyValueError::new_err(
@@ -1219,27 +1248,9 @@ impl PyQuebec {
             // child processes call apply_worker_config(index) to override.
             if let Some(workers) = config.workers {
                 if let Some(worker) = workers.first() {
-                    // Code/env parameters take precedence over config file
-                    if let Some(threads) = worker.threads {
-                        if !has_explicit_threads {
-                            if threads == 0 {
-                                return Err(pyo3::exceptions::PyValueError::new_err(
-                                    "worker_threads must be >= 1 (set via queue.yml workers.threads)",
-                                ));
-                            }
-                            _ctx.worker_threads = threads as u64;
-                        }
-                    }
-                    if let Some(polling_interval) = worker.polling_interval {
-                        if !has_explicit_polling {
-                            _ctx.worker_polling_interval =
-                                secs_to_duration("worker_polling_interval", polling_interval)?;
-                        }
-                    }
-                    // Apply queue configuration (always apply from config if present, as there's no code parameter for this)
-                    if worker.queues.is_some() {
-                        _ctx.worker_queues = worker.queues.clone();
-                    }
+                    // Code/env parameters take precedence over config file,
+                    // the same rules as a supervisor slot's worker config.
+                    apply_worker_cfg_to(&mut _ctx, worker)?;
                 }
             }
 
@@ -1268,7 +1279,9 @@ impl PyQuebec {
                         }
                     }
                     if let Some(enabled) = dispatcher.concurrency_maintenance {
-                        _ctx.dispatcher_concurrency_maintenance = enabled;
+                        if !_ctx.has_explicit_dispatcher_concurrency_maintenance {
+                            _ctx.dispatcher_concurrency_maintenance = enabled;
+                        }
                     }
                     if let Some(enabled) = dispatcher.batch_maintenance {
                         _ctx.dispatcher_batch_maintenance = enabled;
@@ -2285,6 +2298,7 @@ impl PyQuebec {
             dict.set_item(key, value.as_secs_f64())?;
         }
         dict.set_item("dispatcher_batch_size", self.ctx.dispatcher_batch_size)?;
+        dict.set_item("worker_max_rss_bytes", self.ctx.worker_max_rss_bytes)?;
         Ok(dict.into())
     }
 
@@ -2353,7 +2367,7 @@ impl PyQuebec {
     /// probe has succeeded.
     fn supervisor_resource_limits_from_config(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
         let out = PyDict::new(py);
-        let default_max_rss = self.ctx.worker_max_rss_bytes;
+        let default_max_rss = self.ctx.base_worker_max_rss_bytes;
         out.set_item("default_worker_max_rss_bytes", default_max_rss)?;
 
         let env = std::env::var("QUEBEC_ENV").ok();

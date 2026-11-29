@@ -335,6 +335,108 @@ development:
         with pytest.raises(ValueError, match="within Duration range"):
             qc.apply_dispatcher_config(1)
 
+    def test_apply_worker_config_preserves_explicit_constructor_values(
+        self, monkeypatch, tmp_path, db_url, test_prefix
+    ):
+        queue_yml = tmp_path / "queue.yml"
+        queue_yml.write_text(
+            """
+development:
+  workers:
+    - threads: 7
+      polling_interval: 5.0
+"""
+        )
+        monkeypatch.setenv("QUEBEC_CONFIG", str(queue_yml))
+        monkeypatch.delenv("QUEBEC_ENV", raising=False)
+
+        inst = quebec.Quebec(
+            db_url,
+            table_name_prefix=test_prefix,
+            worker_threads=2,
+            worker_polling_interval=0.5,
+        )
+        try:
+            inst.apply_worker_config(0)
+            assert inst.worker_threads == 2
+            assert inst._config_snapshot()["worker_polling_interval"] == 0.5
+        finally:
+            inst.close()
+
+    def test_yaml_threads_are_not_validated_when_overridden(
+        self, monkeypatch, tmp_path, db_url, test_prefix
+    ):
+        queue_yml = tmp_path / "queue.yml"
+        queue_yml.write_text(
+            """
+development:
+  workers:
+    - threads: 0
+"""
+        )
+        monkeypatch.setenv("QUEBEC_CONFIG", str(queue_yml))
+        monkeypatch.delenv("QUEBEC_ENV", raising=False)
+
+        inst = quebec.Quebec(db_url, table_name_prefix=test_prefix, worker_threads=2)
+        try:
+            inst.apply_worker_config(0)
+            assert inst.worker_threads == 2
+        finally:
+            inst.close()
+
+    def test_memory_recycle_at_overrides_env_per_entry(
+        self, monkeypatch, tmp_path, db_url, test_prefix
+    ):
+        """README: an entry's memory_recycle_at overrides the environment for
+        that entry only. An entry without one gets the environment value,
+        not a sibling entry's, and the supervisor sees the same default."""
+        queue_yml = tmp_path / "queue.yml"
+        queue_yml.write_text(
+            """
+development:
+  workers:
+    - memory_recycle_at: max
+    - queues: "*"
+"""
+        )
+        monkeypatch.setenv("QUEBEC_CONFIG", str(queue_yml))
+        monkeypatch.delenv("QUEBEC_ENV", raising=False)
+        monkeypatch.setenv("QUEBEC_WORKER_MAX_RSS_MB", "100")
+        env_bytes = 100 * 1024 * 1024
+
+        inst = quebec.Quebec(db_url, table_name_prefix=test_prefix)
+        try:
+            limits = inst.supervisor_resource_limits_from_config()
+            assert limits["default_worker_max_rss_bytes"] == env_bytes
+            inst.apply_worker_config(0)
+            assert inst._config_snapshot()["worker_max_rss_bytes"] is None
+            inst.apply_worker_config(1)
+            assert inst._config_snapshot()["worker_max_rss_bytes"] == env_bytes
+        finally:
+            inst.close()
+
+    def test_single_process_applies_memory_recycle_at(
+        self, monkeypatch, tmp_path, db_url, test_prefix
+    ):
+        queue_yml = tmp_path / "queue.yml"
+        queue_yml.write_text(
+            """
+development:
+  workers:
+    - memory_recycle_at: 256MiB
+"""
+        )
+        monkeypatch.setenv("QUEBEC_CONFIG", str(queue_yml))
+        monkeypatch.delenv("QUEBEC_ENV", raising=False)
+        monkeypatch.delenv("QUEBEC_WORKER_MAX_RSS_MB", raising=False)
+
+        inst = quebec.Quebec(db_url, table_name_prefix=test_prefix)
+        try:
+            snapshot = inst._config_snapshot()
+            assert snapshot["worker_max_rss_bytes"] == 256 * 1024 * 1024
+        finally:
+            inst.close()
+
     def test_apply_dispatcher_config_preserves_explicit_constructor_values(
         self, monkeypatch, tmp_path, db_url, test_prefix
     ):
