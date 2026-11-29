@@ -881,7 +881,7 @@ where
          fillfactor = 70, \
          autovacuum_vacuum_scale_factor = 0, \
          autovacuum_vacuum_threshold = 1000)",
-        table_config.semaphores
+        crate::query_builder::quote_identifier(DbBackend::Postgres, &table_config.semaphores)
     );
 
     if let Err(e) = db
@@ -907,7 +907,10 @@ pub async fn check_tables_exist<C>(db: &C, table_config: &TableConfig) -> Result
 where
     C: ConnectionTrait,
 {
-    let sql = format!("SELECT 1 FROM {} LIMIT 1", table_config.jobs);
+    let sql = format!(
+        "SELECT 1 FROM {} LIMIT 1",
+        crate::query_builder::quote_identifier(db.get_database_backend(), &table_config.jobs)
+    );
     match db
         .execute_raw(Statement::from_string(db.get_database_backend(), sql))
         .await
