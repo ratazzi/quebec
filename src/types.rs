@@ -463,6 +463,29 @@ impl AsgiRequest {
     }
 }
 
+/// Load the job and its registered class for a claimed row and wrap them in
+/// an `Execution`, as `drain_one` hands out.
+async fn execution_for_claim(
+    ctx: &Arc<AppContext>,
+    claimed: crate::entities::quebec_claimed_executions::Model,
+) -> PyResult<Execution> {
+    let db = ctx
+        .get_db()
+        .await
+        .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
+    let job =
+        crate::query_builder::jobs::find_by_id(db.as_ref(), &ctx.table_config, claimed.job_id)
+            .await
+            .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?
+            .ok_or_else(|| {
+                PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Job record not found")
+            })?;
+    let runnable = Python::attach(|_py| ctx.get_runnable(&job.class_name)).map_err(|e| {
+        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!("Job handler not found: {e}"))
+    })?;
+    Ok(Execution::new(ctx.clone(), claimed, job, runnable))
+}
+
 #[pyclass(name = "Quebec", subclass, from_py_object)]
 #[derive(Debug, Clone)]
 pub struct PyQuebec {
@@ -479,6 +502,21 @@ pub struct PyQuebec {
     pyqueue_mode: Arc<AtomicBool>,
     handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
     control_plane_router: Arc<tokio::sync::Mutex<Option<axum::Router>>>,
+}
+
+/// Copy a handler list out of its lock, so the handlers run without it held:
+/// a handler may register more handlers or call `close()`, which takes the
+/// write lock and would otherwise deadlock.
+pub(crate) fn handler_snapshot(
+    py: Python<'_>,
+    handlers: &RwLock<Vec<Py<PyAny>>>,
+) -> Vec<Py<PyAny>> {
+    handlers
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|handler| handler.clone_ref(py))
+        .collect()
 }
 
 /// Kwargs injected by `JobBuilder.set()` (queue / priority / scheduled_at
@@ -1342,29 +1380,13 @@ impl PyQuebec {
                         "No ready job to claim: {e}"
                     ))
                 })?;
-
-                let db = ctx.get_db().await.map_err(|e| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string())
-                })?;
-                let job = crate::query_builder::jobs::find_by_id(
-                    db.as_ref(),
-                    &ctx.table_config,
-                    claimed.job_id,
-                )
-                .await
-                .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?
-                .ok_or_else(|| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Job record not found")
-                })?;
-
-                let runnable =
-                    Python::attach(|_py| ctx.get_runnable(&job.class_name)).map_err(|e| {
-                        PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                            "Job handler not found: {e}"
-                        ))
-                    })?;
-
-                Ok(Execution::new(ctx, claimed, job, runnable))
+                // As in `drain_batch`: without an Execution to own it, the
+                // Dispatched entry `claim_job` recorded must not linger.
+                let execution = execution_for_claim(&ctx, claimed.clone()).await;
+                if execution.is_err() {
+                    ctx.ledger_remove(claimed.id);
+                }
+                execution
             })
         })
     }
@@ -1911,6 +1933,20 @@ impl PyQuebec {
             self.ctx.job_metrics.recorder().stop();
         });
         self.release_job_classes(py);
+        // Handlers are often closures over this instance; holding them would
+        // keep it, its runtime and its pool alive after close.
+        for handlers in [
+            &self.start_handlers,
+            &self.stop_handlers,
+            &self.shutdown_handlers,
+            &self.worker.start_handlers,
+            &self.worker.stop_handlers,
+        ] {
+            // Take the list out and drop it after the lock is released: a
+            // handler's `__del__` may run here and use the list again.
+            let taken = std::mem::take(&mut *handlers.write().unwrap_or_else(|e| e.into_inner()));
+            drop(taken);
+        }
         Ok(())
     }
 
@@ -3563,11 +3599,7 @@ impl PyQuebec {
         }
 
         // Then call shutdown handlers
-        let handlers = self
-            .shutdown_handlers
-            .read()
-            .map_err(|_| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Lock poisoned"))?;
-        for handler in handlers.iter() {
+        for handler in handler_snapshot(py, &self.shutdown_handlers) {
             debug!("Invoke shutdown handler: {:?}", handler);
             // Call the handler and log any errors, but continue to the next handler
             if let Err(e) = handler.bind(py).call0() {
@@ -3619,11 +3651,7 @@ impl PyQuebec {
 
     pub fn invoke_start_handlers(&self) -> PyResult<()> {
         Python::attach(|py| {
-            let handlers = self
-                .start_handlers
-                .read()
-                .map_err(|_| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Lock poisoned"))?;
-            for handler in handlers.iter() {
+            for handler in handler_snapshot(py, &self.start_handlers) {
                 if let Err(e) = handler.bind(py).call0() {
                     error!("Error calling start handler: {:?}", e);
                 }
@@ -3634,11 +3662,7 @@ impl PyQuebec {
 
     pub fn invoke_stop_handlers(&self) -> PyResult<()> {
         Python::attach(|py| {
-            let handlers = self
-                .stop_handlers
-                .read()
-                .map_err(|_| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Lock poisoned"))?;
-            for handler in handlers.iter() {
+            for handler in handler_snapshot(py, &self.stop_handlers) {
                 if let Err(e) = handler.bind(py).call0() {
                     error!("Error calling stop handler: {:?}", e);
                 }

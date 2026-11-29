@@ -1568,8 +1568,19 @@ impl Execution {
         //     possibly-executed InFlight job is skipped by graceful shutdown's
         //     release (never requeued) rather than leaking, even if the owning
         //     `Execution` is kept alive by the Python runner and never dropped.
-        let _in_flight =
-            crate::context::InFlightGuard::new(self.ctx.claim_ledger.clone(), self.claimed.id);
+        let Some(_in_flight) =
+            crate::context::InFlightGuard::begin(self.ctx.claim_ledger.clone(), self.claimed.id)
+        else {
+            warn!(
+                claimed_id = self.claimed.id,
+                job_id = self.job.id,
+                "Not performing: the claim was handed back or already ran"
+            );
+            return Err(QuebecError::runtime(format!(
+                "claimed execution {} is no longer held by this worker",
+                self.claimed.id
+            )));
+        };
 
         let supervised = self
             .ctx
@@ -3409,6 +3420,10 @@ impl Worker {
         self.finish_deferred_unblocks(&db).await;
         let job =
             job?.ok_or_else(|| QuebecError::Database(DbErr::Custom("No job found".into())))?;
+        // As in `claim_jobs`: a claimed row is Dispatched until it performs,
+        // which is what lets a graceful shutdown hand it back.
+        self.ctx
+            .ledger_set(job.id, crate::context::ClaimState::Dispatched);
 
         Ok(job)
     }
@@ -4364,6 +4379,15 @@ impl Worker {
             let job_id = execution.job_id;
             let execution_id = execution.id;
 
+            // The snapshot above can be stale by now: an Execution handed out
+            // by drain_one/drain_batch may have started meanwhile. Take the
+            // claim over under the ledger lock first; the loser of that race
+            // leaves it alone, so the job never both runs here and goes back
+            // to ready for another worker.
+            if !self.ctx.ledger_take_dispatched(execution_id) {
+                continue;
+            }
+
             let result = db
                 .transaction::<_, bool, DbErr>(|txn| {
                     let ctx = ctx.clone();
@@ -4403,6 +4427,11 @@ impl Worker {
                         "Failed to release claimed execution {} (job {}) on shutdown: {:?}; leaving it claimed for recovery",
                         execution_id, job_id, e
                     );
+                    // Do not restore `Dispatched`: an error does not prove the
+                    // requeue rolled back (a lost commit ack leaves the job
+                    // ready for another worker), so the old handle must stay
+                    // unable to `begin()`. A claim that really survived is
+                    // reclaimed by the orphan sweep like any missing-entry row.
                 }
             }
         }
@@ -5062,8 +5091,7 @@ impl Worker {
 
         // Call worker stop handlers before exiting.
         Python::attach(|py| {
-            let handlers = self.stop_handlers.read().expect("Lock poisoned");
-            for handler in handlers.iter() {
+            for handler in crate::types::handler_snapshot(py, &self.stop_handlers) {
                 match handler.bind(py).call0() {
                     Ok(_) => debug!("Worker stop handler executed successfully in main loop"),
                     Err(e) => error!("Error calling worker stop handler in main loop: {:?}", e),
@@ -5209,8 +5237,7 @@ impl Worker {
 
         // Call worker start handlers before starting the main loop
         Python::attach(|py| {
-            let handlers = self.start_handlers.read().expect("Lock poisoned");
-            for handler in handlers.iter() {
+            for handler in crate::types::handler_snapshot(py, &self.start_handlers) {
                 match handler.bind(py).call0() {
                     Ok(_) => debug!("Worker start handler executed successfully in main loop"),
                     Err(e) => error!("Error calling worker start handler in main loop: {:?}", e),

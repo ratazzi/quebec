@@ -568,9 +568,14 @@ pub async fn sweep_stalled(
                     touched.insert(batch_id);
                 }
             }
+            // As in step 2, a batch whose callbacks fail to enqueue stays
+            // unfinished for the next pass instead of ending this one. Its
+            // row is gone, so the next page cannot select it again.
             for batch_id in touched {
-                if try_finish(ctx, db, batch_id).await? {
-                    stats.finished_batches += 1;
+                match try_finish(ctx, db, batch_id).await {
+                    Ok(true) => stats.finished_batches += 1,
+                    Ok(false) => {}
+                    Err(e) => warn!(batch_id, "batch sweep: could not finish batch: {e}"),
                 }
             }
         }

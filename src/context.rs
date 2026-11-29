@@ -762,6 +762,27 @@ impl InFlightGuard {
             .insert(id, ClaimState::InFlight);
         Self { ledger, id }
     }
+
+    /// Like [`Self::new`], but only for a claim this process still holds:
+    /// one recorded as `Dispatched` (claimed, not started) or `InFlight`
+    /// (picked). `None` when the claim was handed back (no entry, e.g. by a
+    /// graceful shutdown that requeued it for another worker) or already ran
+    /// (`CleanupPending`); performing it then would run the job twice.
+    pub fn begin(
+        ledger: Arc<std::sync::Mutex<std::collections::HashMap<i64, ClaimState>>>,
+        id: i64,
+    ) -> Option<Self> {
+        {
+            let mut entries = ledger.lock().unwrap_or_else(|e| e.into_inner());
+            match entries.get(&id) {
+                Some(ClaimState::Dispatched | ClaimState::InFlight) => {
+                    entries.insert(id, ClaimState::InFlight);
+                }
+                _ => return None,
+            }
+        }
+        Some(Self { ledger, id })
+    }
 }
 
 impl Drop for InFlightGuard {
@@ -961,6 +982,19 @@ impl AppContext {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&id);
+    }
+
+    /// Take a `Dispatched` claim off the ledger for handing it back, under
+    /// the same lock `InFlightGuard::begin` takes it to perform. Exactly one
+    /// side wins: false when the claim already started (or is gone).
+    pub fn ledger_take_dispatched(&self, id: i64) -> bool {
+        let mut ledger = self.claim_ledger.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(ledger.get(&id), Some(ClaimState::Dispatched)) {
+            ledger.remove(&id);
+            true
+        } else {
+            false
+        }
     }
 
     /// True when the claim ledger has no tracked entries. Poison-recovering.
