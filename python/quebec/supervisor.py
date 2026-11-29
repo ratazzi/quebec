@@ -1465,7 +1465,8 @@ class Supervisor:
             try:
                 os.kill(pid, signal.SIGKILL)
             except ProcessLookupError:
-                pass
+                # Reaped elsewhere, so the wait loop below never sees it.
+                self._reclaim_child(pid, self._children.pop(pid, None), None)
 
         while self._children:
             pid, status = self._reap_one(block=True)
