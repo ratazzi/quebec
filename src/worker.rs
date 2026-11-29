@@ -4379,6 +4379,15 @@ impl Worker {
             let job_id = execution.job_id;
             let execution_id = execution.id;
 
+            // The snapshot above can be stale by now: an Execution handed out
+            // by drain_one/drain_batch may have started meanwhile. Take the
+            // claim over under the ledger lock first; the loser of that race
+            // leaves it alone, so the job never both runs here and goes back
+            // to ready for another worker.
+            if !self.ctx.ledger_take_dispatched(execution_id) {
+                continue;
+            }
+
             let result = db
                 .transaction::<_, bool, DbErr>(|txn| {
                     let ctx = ctx.clone();
@@ -4418,6 +4427,9 @@ impl Worker {
                         "Failed to release claimed execution {} (job {}) on shutdown: {:?}; leaving it claimed for recovery",
                         execution_id, job_id, e
                     );
+                    // Still claimed and never started: record it as such again.
+                    self.ctx
+                        .ledger_set(execution_id, crate::context::ClaimState::Dispatched);
                 }
             }
         }

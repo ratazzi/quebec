@@ -973,6 +973,19 @@ impl AppContext {
             .remove(&id);
     }
 
+    /// Take a `Dispatched` claim off the ledger for handing it back, under
+    /// the same lock `InFlightGuard::begin` takes it to perform. Exactly one
+    /// side wins: false when the claim already started (or is gone).
+    pub fn ledger_take_dispatched(&self, id: i64) -> bool {
+        let mut ledger = self.claim_ledger.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(ledger.get(&id), Some(ClaimState::Dispatched)) {
+            ledger.remove(&id);
+            true
+        } else {
+            false
+        }
+    }
+
     /// True when the claim ledger has no tracked entries. Poison-recovering.
     pub fn ledger_is_empty(&self) -> bool {
         self.claim_ledger

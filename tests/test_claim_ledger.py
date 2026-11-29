@@ -20,12 +20,14 @@ empty. These tests pin those transitions deterministically.
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, wait
+
 import pytest
 import quebec
 from sqlalchemy import text
 from sqlalchemy.orm import sessionmaker
 
-from .helpers import create_database_engine, insert_returning_id
+from .helpers import create_database_engine, insert_returning_id, wait_until
 
 
 def _claimed_id(session, prefix: str, job_id: int) -> int:
@@ -225,6 +227,61 @@ def test_released_execution_does_not_perform(qc_with_sqlalchemy, db_assert):
     session.expire_all()
     assert db_assert.count_ready_executions() == 1
     assert db_assert.count_failed_executions() == 0
+
+
+def test_perform_and_shutdown_release_do_not_both_take_a_claim(
+    qc_with_sqlalchemy, db_assert
+):
+    """Shutdown read the claim as Dispatched, then waits on the database to
+    hand it back; a held Execution performing meanwhile must not run a job
+    that shutdown is about to requeue for another worker."""
+    ctx = qc_with_sqlalchemy
+    if not ctx["db_url"].startswith("postgresql"):
+        pytest.skip("needs a row lock that blocks the release mid-way")
+    qc = ctx["qc"]
+    session = ctx["session"]
+    prefix = ctx["prefix"]
+    _CountingJob.runs = 0
+    qc.register_job(_CountingJob)
+    process_id = qc.register_worker_process()
+    enqueued = _CountingJob.perform_later(qc)
+    execution = qc.drain_one()
+    claimed_id = _claimed_id(session, prefix, enqueued.id)
+    session.rollback()
+
+    def lock_waiters():
+        with ctx["engine"].connect() as conn:
+            return conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM pg_stat_activity "
+                    "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+                )
+            ).scalar()
+
+    pool = ThreadPoolExecutor(max_workers=2)
+    try:
+        with ctx["engine"].connect() as blocker:
+            transaction = blocker.begin()
+            blocker.execute(
+                text(
+                    f"SELECT id FROM {prefix}_claimed_executions WHERE id = :id FOR UPDATE"
+                ),
+                {"id": claimed_id},
+            )
+            release = pool.submit(qc.release_claimed_for_shutdown, process_id)
+            wait_until(lambda: lock_waiters() >= 1, timeout=10)
+            perform = pool.submit(execution.perform)
+            wait([perform], timeout=2)  # Give perform its chance to run.
+            transaction.rollback()
+        assert release.result(timeout=10) == 1
+        with pytest.raises(RuntimeError, match="no longer held"):
+            perform.result(timeout=10)
+    finally:
+        pool.shutdown(wait=True)
+
+    assert _CountingJob.runs == 0
+    session.expire_all()
+    assert db_assert.count_ready_executions() == 1
 
 
 def test_drain_one_clears_the_ledger_when_it_cannot_build_the_execution(
