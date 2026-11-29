@@ -480,6 +480,21 @@ pub struct PyQuebec {
     control_plane_router: Arc<tokio::sync::Mutex<Option<axum::Router>>>,
 }
 
+/// Copy a handler list out of its lock, so the handlers run without it held:
+/// a handler may register more handlers or call `close()`, which takes the
+/// write lock and would otherwise deadlock.
+pub(crate) fn handler_snapshot(
+    py: Python<'_>,
+    handlers: &RwLock<Vec<Py<PyAny>>>,
+) -> Vec<Py<PyAny>> {
+    handlers
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .map(|handler| handler.clone_ref(py))
+        .collect()
+}
+
 /// Kwargs injected by `JobBuilder.set()` (queue / priority / scheduled_at
 /// overrides). They are consumed by the enqueue path and must be stripped from
 /// the job's serialized arguments and user `queue` / `concurrency_key` callables. Only
@@ -1905,6 +1920,20 @@ impl PyQuebec {
             self.ctx.job_metrics.recorder().stop();
         });
         self.release_job_classes(py);
+        // Handlers are often closures over this instance; holding them would
+        // keep it, its runtime and its pool alive after close.
+        for handlers in [
+            &self.start_handlers,
+            &self.stop_handlers,
+            &self.shutdown_handlers,
+            &self.worker.start_handlers,
+            &self.worker.stop_handlers,
+        ] {
+            // Take the list out and drop it after the lock is released: a
+            // handler's `__del__` may run here and use the list again.
+            let taken = std::mem::take(&mut *handlers.write().unwrap_or_else(|e| e.into_inner()));
+            drop(taken);
+        }
         Ok(())
     }
 
@@ -3556,11 +3585,7 @@ impl PyQuebec {
         }
 
         // Then call shutdown handlers
-        let handlers = self
-            .shutdown_handlers
-            .read()
-            .map_err(|_| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Lock poisoned"))?;
-        for handler in handlers.iter() {
+        for handler in handler_snapshot(py, &self.shutdown_handlers) {
             debug!("Invoke shutdown handler: {:?}", handler);
             // Call the handler and log any errors, but continue to the next handler
             if let Err(e) = handler.bind(py).call0() {
@@ -3612,11 +3637,7 @@ impl PyQuebec {
 
     pub fn invoke_start_handlers(&self) -> PyResult<()> {
         Python::attach(|py| {
-            let handlers = self
-                .start_handlers
-                .read()
-                .map_err(|_| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Lock poisoned"))?;
-            for handler in handlers.iter() {
+            for handler in handler_snapshot(py, &self.start_handlers) {
                 if let Err(e) = handler.bind(py).call0() {
                     error!("Error calling start handler: {:?}", e);
                 }
@@ -3627,11 +3648,7 @@ impl PyQuebec {
 
     pub fn invoke_stop_handlers(&self) -> PyResult<()> {
         Python::attach(|py| {
-            let handlers = self
-                .stop_handlers
-                .read()
-                .map_err(|_| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>("Lock poisoned"))?;
-            for handler in handlers.iter() {
+            for handler in handler_snapshot(py, &self.stop_handlers) {
                 if let Err(e) = handler.bind(py).call0() {
                     error!("Error calling stop handler: {:?}", e);
                 }

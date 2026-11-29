@@ -5091,8 +5091,7 @@ impl Worker {
 
         // Call worker stop handlers before exiting.
         Python::attach(|py| {
-            let handlers = self.stop_handlers.read().expect("Lock poisoned");
-            for handler in handlers.iter() {
+            for handler in crate::types::handler_snapshot(py, &self.stop_handlers) {
                 match handler.bind(py).call0() {
                     Ok(_) => debug!("Worker stop handler executed successfully in main loop"),
                     Err(e) => error!("Error calling worker stop handler in main loop: {:?}", e),
@@ -5238,8 +5237,7 @@ impl Worker {
 
         // Call worker start handlers before starting the main loop
         Python::attach(|py| {
-            let handlers = self.start_handlers.read().expect("Lock poisoned");
-            for handler in handlers.iter() {
+            for handler in crate::types::handler_snapshot(py, &self.start_handlers) {
                 match handler.bind(py).call0() {
                     Ok(_) => debug!("Worker start handler executed successfully in main loop"),
                     Err(e) => error!("Error calling worker start handler in main loop: {:?}", e),
