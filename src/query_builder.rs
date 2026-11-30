@@ -1072,6 +1072,7 @@ pub mod ready_executions {
         queue_name: Option<&str>,
         process_id: Option<i64>,
         limit: u64,
+        now: chrono::NaiveDateTime,
     ) -> Result<(Vec<crate::entities::quebec_claimed_executions::Model>, bool), DbErr>
     where
         C: ConnectionTrait,
@@ -1081,7 +1082,7 @@ pub mod ready_executions {
         let ready = &table_config.ready_executions;
         let claimed = &table_config.claimed_executions;
         let pauses = &table_config.pauses;
-        let now = chrono::Utc::now().naive_utc();
+
         let mut values: Vec<Value> = vec![
             i64::try_from(limit).unwrap_or(i64::MAX).into(),
             process_id.into(),
@@ -2093,6 +2094,28 @@ pub mod claimed_executions {
             .column(Asterisk)
             .from(table)
             .and_where(Expr::col(col("process_id")).eq(process_id))
+            .to_owned();
+
+        execute_select(db, query).await
+    }
+
+    /// The claims that claim calls of `process_id` wrote with these
+    /// `created_at` stamps (see `AppContext::next_claim_stamp`).
+    pub async fn find_by_process_and_stamp<C>(
+        db: &C,
+        table_config: &TableConfig,
+        process_id: i64,
+        stamps: &[chrono::NaiveDateTime],
+    ) -> Result<Vec<quebec_claimed_executions::Model>, DbErr>
+    where
+        C: ConnectionTrait,
+    {
+        let table = Alias::new(&table_config.claimed_executions);
+        let query = Query::select()
+            .column(Asterisk)
+            .from(table)
+            .and_where(Expr::col(col("process_id")).eq(process_id))
+            .and_where(Expr::col(col("created_at")).is_in(stamps.iter().copied()))
             .to_owned();
 
         execute_select(db, query).await
