@@ -3165,11 +3165,7 @@ impl Worker {
                     // Same zero-overhead pattern: when no class declared
                     // `rate_limit_max`, the entire rate gate is skipped
                     // (one `is_empty()` check per claim).
-                    let rate_limit_enabled = ctx
-                        .rate_limited_classes
-                        .read()
-                        .map(|r| !r.is_empty())
-                        .unwrap_or(false);
+                    let rate_limit_enabled = Self::rate_limits_enabled(&ctx);
 
                     // For queues listed in `experimental_queue_concurrency`,
                     // attempt the `queue:<name>` semaphore between find and
@@ -3435,15 +3431,10 @@ impl Worker {
         ctx: &AppContext,
         selector: Option<&crate::config::QueueSelector>,
     ) -> Option<Option<String>> {
-        let rate_limited = ctx
-            .rate_limited_classes
-            .read()
-            .map(|r| !r.is_empty())
-            .unwrap_or(true);
         if !ctx.dsn.is_postgres()
             || !ctx.use_skip_locked
             || !ctx.experimental_queue_concurrency.is_empty()
-            || rate_limited
+            || Self::rate_limits_enabled(ctx)
         {
             return None;
         }
@@ -3454,6 +3445,15 @@ impl Worker {
             [(false, queue)] => Some(Some(queue.clone())),
             _ => None,
         }
+    }
+
+    /// Whether any job class has a rate limit. A poisoned lock only means a
+    /// writer panicked; the registry it guards is still the one to read.
+    fn rate_limits_enabled(ctx: &AppContext) -> bool {
+        !ctx.rate_limited_classes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
     }
 
     pub async fn claim_jobs(
@@ -3471,25 +3471,26 @@ impl Worker {
 
         // The common poll — every queue, or one named queue, with no queue
         // or rate limits — claims in one statement on PostgreSQL instead of a
-        // transaction of five. It claims nothing while a pause applies or
-        // nothing is ready, and the transactional path below then runs as
-        // before, so paused queues keep their per-queue polls.
+        // transaction of five. Its result is final, empty or not, unless an
+        // all-queue poll was held back by a pause: then the transactional
+        // path below polls the unpaused queues one by one, as before.
         let fast_claimed = match Self::single_statement_claim(&self.ctx, queue_selector.as_ref()) {
             Some(queue) => {
-                query_builder::ready_executions::claim_postgres(
+                let (claims, held_by_pause) = query_builder::ready_executions::claim_postgres(
                     db.as_ref(),
                     &table_config,
                     queue.as_deref(),
                     process_id,
                     batch_size,
                 )
-                .await?
+                .await?;
+                (!held_by_pause).then_some(claims)
             }
-            None => Vec::new(),
+            None => None,
         };
 
-        let jobs = if !fast_claimed.is_empty() {
-            Ok(fast_claimed)
+        let jobs = if let Some(claims) = fast_claimed {
+            Ok(claims)
         } else {
             db.transaction::<_, Vec<quebec_claimed_executions::Model>, DbErr>(|txn| {
                 let table_config = table_config.clone();
@@ -3519,11 +3520,7 @@ impl Worker {
                     let queue_concurrency_enabled = !ctx.experimental_queue_concurrency.is_empty();
                     // EXPERIMENTAL: same zero-overhead pattern for the
                     // sliding-window rate gate.
-                    let rate_limit_enabled = ctx
-                        .rate_limited_classes
-                        .read()
-                        .map(|r| !r.is_empty())
-                        .unwrap_or(false);
+                    let rate_limit_enabled = Self::rate_limits_enabled(&ctx);
 
                     // Helper macro to claim jobs from a queue (batch insert + batch delete).
                     // EXPERIMENTAL: when `experimental_queue_concurrency` is
