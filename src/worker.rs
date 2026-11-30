@@ -5492,15 +5492,13 @@ impl Worker {
                 self.stash_dispatch_retry(claimed.clone()).await;
                 return;
             };
-            // Use a single quick transaction to fetch all job data
-            let jobs_result = processing_db
-                .transaction::<_, Vec<quebec_jobs::Model>, DbErr>(|txn| {
-                    let table_config = table_config.clone();
-                    Box::pin(async move {
-                        query_builder::jobs::find_by_ids(txn, &table_config, job_ids).await
-                    })
-                })
-                .await;
+            // One SELECT, outside any transaction: a single statement already
+            // reads one consistent snapshot, and it neither locks nor writes,
+            // so BEGIN/COMMIT around it only cost two more round trips per
+            // claimed batch.
+            let jobs_result =
+                query_builder::jobs::find_by_ids(processing_db.as_ref(), &table_config, job_ids)
+                    .await;
 
             match jobs_result {
                 Ok(jobs) => jobs,
