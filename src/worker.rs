@@ -1981,6 +1981,38 @@ impl Execution {
                 }
             }
 
+            // The common case — a successful, kept job outside any batch,
+            // retry or queue limit — finishes in one autocommitted statement
+            // on PostgreSQL instead of BEGIN/UPDATE/DELETE/COMMIT.
+            if !failed
+                && retry_job_data.is_none()
+                && job.batch_id.is_none()
+                && preserve_finished_jobs
+                && !ctx.experimental_queue_concurrency.contains_key(&queue_name)
+                && db.get_database_backend() == sea_orm::DbBackend::Postgres
+            {
+                transaction_result = match query_builder::claimed_executions::finish_job_postgres(
+                    db.as_ref(),
+                    &table_config_orig,
+                    claimed_id,
+                )
+                .await
+                {
+                    Ok(true) => Ok((false, None)),
+                    // Same as the transactional path's delete of 0 rows: the
+                    // claim is gone, nothing was written.
+                    Ok(false) => Err(TransactionError::Transaction(DbErr::Custom(
+                        "Claimed job not found".into(),
+                    ))),
+                    Err(e) => Err(TransactionError::Transaction(e)),
+                };
+                if transaction_result.is_ok() {
+                    finalized_here = true;
+                    break;
+                }
+                continue;
+            }
+
             let retry_job_data = retry_job_data.clone();
             let table_config = table_config_orig.clone();
             let job = job.clone();

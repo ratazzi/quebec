@@ -120,6 +120,41 @@ def test_after_executed_retry_treats_missing_claim_as_committed(
     assert qc._ledger_state(claimed_id) is None
 
 
+def test_finishing_a_job_whose_claim_is_gone_leaves_it_unfinished(
+    qc_with_sqlalchemy, db_assert
+) -> None:
+    """The claim's delete is the ownership gate when a job finishes.
+
+    If the claim was removed first (its process pruned, say, and the claim
+    released elsewhere), the finishing worker no longer owns the job: it must
+    not mark it finished, nor record it as failed. On PostgreSQL the success
+    path runs as one statement that deletes the claim and updates the job
+    together; this checks it writes nothing when the delete finds no row.
+    """
+    qc = qc_with_sqlalchemy["qc"]
+    session = qc_with_sqlalchemy["session"]
+    prefix = qc_with_sqlalchemy["prefix"]
+
+    ExecutingJob.executions = []
+    qc.register_job(ExecutingJob)
+
+    enqueued = ExecutingJob.perform_later(qc, "taken-away", status="queued")
+    execution = qc.drain_one()
+    session.execute(
+        text(f"DELETE FROM {prefix}_claimed_executions WHERE job_id = :job_id"),
+        {"job_id": enqueued.id},
+    )
+    session.commit()
+
+    execution.perform()
+    session.expire_all()
+
+    assert ExecutingJob.executions == [("taken-away", "queued")]
+    assert not db_assert.job_is_finished(enqueued.id)
+    assert db_assert.count_claimed_executions() == 0
+    assert db_assert.count_failed_executions() == 0
+
+
 @pytest.mark.parametrize("error", [SystemExit(3), KeyboardInterrupt()])
 def test_post_records_a_base_exception_as_a_failure(
     qc_with_sqlalchemy, db_assert, error
