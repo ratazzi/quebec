@@ -4,7 +4,7 @@ use english_to_cron::str_cron_syntax;
 use sea_orm::{ConnectOptions, Database, DatabaseConnection, DbErr};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
@@ -732,6 +732,14 @@ pub struct AppContext {
     /// `Mutex<HashMap>`: the guarded section is a single
     /// insert/remove/contains/clone, never held across an await.
     pub claim_ledger: Arc<std::sync::Mutex<std::collections::HashMap<i64, ClaimState>>>,
+    /// Claims whose result never came back: the statement failed after it
+    /// may have committed, as when the server dies between commit and reply.
+    /// Kept as (process id, the `created_at` stamp the claim wrote); none was
+    /// handed to a thread, so they go back to ready once the database answers.
+    pub lost_claims: Mutex<Vec<(i64, chrono::NaiveDateTime)>>,
+    /// The last claim stamp handed out, in microseconds since the epoch, so
+    /// every claim this process makes writes a `created_at` of its own.
+    pub last_claim_stamp_us: AtomicI64,
     pub worker_memory_recycle_requested: AtomicBool,
     pub worker_memory_recycle_started_at: Mutex<Option<Instant>>,
     pub worker_last_rss_bytes: AtomicU64,
@@ -997,6 +1005,36 @@ impl AppContext {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(id, state);
+    }
+
+    /// A `created_at` for a claim that no earlier claim of this process
+    /// wrote: now, at the microsecond precision every backend stores, or one
+    /// microsecond past the last stamp. A claim whose result is lost can then
+    /// be found again by (process id, stamp) alone.
+    pub fn next_claim_stamp(&self) -> chrono::NaiveDateTime {
+        let now = chrono::Utc::now().timestamp_micros();
+        let previous = self
+            .last_claim_stamp_us
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |last| {
+                Some(now.max(last + 1))
+            })
+            .unwrap_or(now);
+        chrono::DateTime::from_timestamp_micros(now.max(previous + 1))
+            .map(|stamp| stamp.naive_utc())
+            .unwrap_or_else(|| chrono::Utc::now().naive_utc())
+    }
+
+    /// Remember a claim whose result was lost, to put back to ready later.
+    pub fn record_lost_claim(&self, process_id: i64, stamp: chrono::NaiveDateTime) {
+        self.lost_claims
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((process_id, stamp));
+    }
+
+    /// Take every remembered lost claim, leaving none behind.
+    pub fn take_lost_claims(&self) -> Vec<(i64, chrono::NaiveDateTime)> {
+        std::mem::take(&mut *self.lost_claims.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Remove `id` from the claim ledger. Poison-recovering.
@@ -1453,6 +1491,8 @@ impl AppContext {
             claim_in_progress: AtomicBool::new(false),
             proc_slot: None,
             claim_ledger: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            lost_claims: Mutex::new(Vec::new()),
+            last_claim_stamp_us: AtomicI64::new(0),
             worker_memory_recycle_requested: AtomicBool::new(false),
             worker_memory_recycle_started_at: Mutex::new(None),
             worker_last_rss_bytes: AtomicU64::new(0),
@@ -1677,6 +1717,8 @@ impl AppContext {
             // dispatch channel, so claim-ledger ids must not be shared with the
             // parent (whose claims belong to a different process record).
             claim_ledger: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            lost_claims: Mutex::new(Vec::new()),
+            last_claim_stamp_us: AtomicI64::new(0),
             worker_memory_recycle_requested: AtomicBool::new(false),
             worker_memory_recycle_started_at: Mutex::new(None),
             worker_last_rss_bytes: AtomicU64::new(0),

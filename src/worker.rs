@@ -3197,11 +3197,7 @@ impl Worker {
                     // Same zero-overhead pattern: when no class declared
                     // `rate_limit_max`, the entire rate gate is skipped
                     // (one `is_empty()` check per claim).
-                    let rate_limit_enabled = ctx
-                        .rate_limited_classes
-                        .read()
-                        .map(|r| !r.is_empty())
-                        .unwrap_or(false);
+                    let rate_limit_enabled = Self::rate_limits_enabled(&ctx);
 
                     // For queues listed in `experimental_queue_concurrency`,
                     // attempt the `queue:<name>` semaphore between find and
@@ -3454,6 +3450,121 @@ impl Worker {
         }
     }
 
+    /// Whether a claim can run as one statement (see
+    /// [`query_builder::ready_executions::claim_postgres`]), and over which
+    /// queue: `Some(None)` for every queue, `Some(Some(name))` for one.
+    ///
+    /// Only on PostgreSQL with SKIP LOCKED, without experimental queue
+    /// concurrency or rate limits (they gate each candidate row), and for
+    /// the two poll shapes that take every row they find: all queues, or a
+    /// single queue named without a wildcard. Anything else — a queue list,
+    /// a prefix pattern — polls queue by queue in its transaction.
+    fn single_statement_claim(
+        ctx: &AppContext,
+        selector: Option<&crate::config::QueueSelector>,
+    ) -> Option<Option<String>> {
+        if !ctx.dsn.is_postgres()
+            || !ctx.use_skip_locked
+            || !ctx.experimental_queue_concurrency.is_empty()
+            || Self::rate_limits_enabled(ctx)
+        {
+            return None;
+        }
+        let patterns =
+            selector.map_or_else(|| vec![(false, "*".to_string())], |q| q.ordered_patterns());
+        match patterns.as_slice() {
+            [(false, pattern)] if pattern == "*" => Some(None),
+            [(false, queue)] => Some(Some(queue.clone())),
+            _ => None,
+        }
+    }
+
+    /// Whether any job class has a rate limit. A poisoned lock only means a
+    /// writer panicked; the registry it guards is still the one to read.
+    fn rate_limits_enabled(ctx: &AppContext) -> bool {
+        !ctx.rate_limited_classes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
+
+    /// Put back to ready the claims this process made but never received:
+    /// their statement committed and then failed with the connection, so
+    /// nothing here holds them and no thread ran them, yet their process
+    /// stays alive, out of reach of the orphan sweeps. Found again by the
+    /// stamp each claim call wrote. When the database still can't be
+    /// reached, they are kept for the next call.
+    ///
+    /// Solid Queue never keeps such rows: its poll loop doesn't rescue a
+    /// claim error, so the worker shuts down, and deregistering it releases
+    /// every claim it holds back to ready; if the database is still down,
+    /// its supervisor fails them with `ProcessExitError`, or pruning does
+    /// later. Quebec keeps polling through the error instead, so it puts
+    /// the rows back itself, without a restart, and they never fail.
+    async fn recover_lost_claims(&self, db: &DatabaseConnection) {
+        let lost = self.ctx.take_lost_claims();
+        if lost.is_empty() {
+            return;
+        }
+        match Self::requeue_lost_claims(&self.ctx, db, &lost).await {
+            Ok(0) => debug!("No lost claims committed among {} failed claim call(s)", lost.len()),
+            Ok(requeued) => warn!(
+                "Put {} claimed job(s) back to ready: their claim committed but its result was lost with the database connection",
+                requeued
+            ),
+            Err(e) => {
+                debug!("Could not look up lost claims yet: {:?}", e);
+                lost.into_iter()
+                    .for_each(|(process_id, stamp)| self.ctx.record_lost_claim(process_id, stamp));
+            }
+        }
+    }
+
+    async fn requeue_lost_claims(
+        ctx: &Arc<AppContext>,
+        db: &DatabaseConnection,
+        lost: &[(i64, chrono::NaiveDateTime)],
+    ) -> std::result::Result<usize, DbErr> {
+        let mut by_process: std::collections::HashMap<i64, Vec<chrono::NaiveDateTime>> =
+            std::collections::HashMap::new();
+        for &(process_id, stamp) in lost {
+            by_process.entry(process_id).or_default().push(stamp);
+        }
+        let mut found = Vec::new();
+        for (process_id, stamps) in by_process {
+            for chunk in stamps.chunks(500) {
+                found.extend(
+                    query_builder::claimed_executions::find_by_process_and_stamp(
+                        db,
+                        &ctx.table_config,
+                        process_id,
+                        chunk,
+                    )
+                    .await?,
+                );
+            }
+        }
+        // A claim that made it into the ledger was received after all.
+        let ledger = ctx.ledger_snapshot();
+        let mut requeued = 0;
+        for execution in found.into_iter().filter(|e| !ledger.contains_key(&e.id)) {
+            let txn_ctx = ctx.clone();
+            let back = db
+                .transaction::<_, bool, DbErr>(|txn| {
+                    Box::pin(async move {
+                        Worker::requeue_claimed(&txn_ctx, txn, execution.job_id, execution.id).await
+                    })
+                })
+                .await
+                .map_err(|e| match e {
+                    sea_orm::TransactionError::Connection(e)
+                    | sea_orm::TransactionError::Transaction(e) => e,
+                })?;
+            requeued += usize::from(back);
+        }
+        Ok(requeued)
+    }
+
     pub async fn claim_jobs(
         &self,
         batch_size: u64,
@@ -3467,8 +3578,37 @@ impl Worker {
         // EXPERIMENTAL: shared `ctx` for per-record queue-level acquire below.
         let ctx = self.ctx.clone();
 
-        let jobs = db
-            .transaction::<_, Vec<quebec_claimed_executions::Model>, DbErr>(|txn| {
+        // The common poll — every queue, or one named queue, with no queue
+        // or rate limits — claims in one statement on PostgreSQL instead of a
+        // transaction of five. Its result is final, empty or not, unless an
+        // all-queue poll was held back by a pause: then the transactional
+        // path below polls the unpaused queues one by one, as before.
+        self.recover_lost_claims(db.as_ref()).await;
+        // Every claim row this call writes carries this `created_at`, unique
+        // to the call, so if its result is lost the rows can be found again.
+        let stamp = self.ctx.next_claim_stamp();
+
+        let fast_claimed = match Self::single_statement_claim(&self.ctx, queue_selector.as_ref()) {
+            Some(queue) => match query_builder::ready_executions::claim_postgres(
+                db.as_ref(),
+                &table_config,
+                queue.as_deref(),
+                process_id,
+                batch_size,
+                stamp,
+            )
+            .await
+            {
+                Ok((claims, held_by_pause)) => (!held_by_pause).then_some(Ok(claims)),
+                Err(e) => Some(Err(sea_orm::TransactionError::Transaction(e))),
+            },
+            None => None,
+        };
+
+        let jobs = if let Some(result) = fast_claimed {
+            result
+        } else {
+            db.transaction::<_, Vec<quebec_claimed_executions::Model>, DbErr>(|txn| {
                 let table_config = table_config.clone();
                 let ctx = ctx.clone();
                 Box::pin(async move {
@@ -3496,11 +3636,7 @@ impl Worker {
                     let queue_concurrency_enabled = !ctx.experimental_queue_concurrency.is_empty();
                     // EXPERIMENTAL: same zero-overhead pattern for the
                     // sliding-window rate gate.
-                    let rate_limit_enabled = ctx
-                        .rate_limited_classes
-                        .read()
-                        .map(|r| !r.is_empty())
-                        .unwrap_or(false);
+                    let rate_limit_enabled = Self::rate_limits_enabled(&ctx);
 
                     // Helper macro to claim jobs from a queue (batch insert + batch delete).
                     // EXPERIMENTAL: when `experimental_queue_concurrency` is
@@ -3598,7 +3734,7 @@ impl Worker {
                                 }
 
                                 if !accepted.is_empty() {
-                                    let now = chrono::Utc::now().naive_utc();
+                                    let now = stamp;
                                     let insert_data: Vec<(
                                         i64,
                                         Option<i64>,
@@ -3719,7 +3855,7 @@ impl Worker {
                                 }
 
                                 if !accepted.is_empty() {
-                                    let now = chrono::Utc::now().naive_utc();
+                                    let now = stamp;
                                     let insert_data: Vec<(
                                         i64,
                                         Option<i64>,
@@ -3843,9 +3979,23 @@ impl Worker {
                     Ok(claimed_jobs)
                 })
             })
-            .await;
+            .await
+        };
         self.finish_deferred_batches(&db).await;
         self.finish_deferred_unblocks(&db).await;
+        // A claim that failed may still have committed: the server can die
+        // after its commit and before its reply. Remember the call, unless the
+        // error came before any statement reached the server.
+        if let (Err(e), Some(process_id)) = (&jobs, process_id) {
+            let never_sent = matches!(
+                e,
+                sea_orm::TransactionError::Connection(DbErr::ConnectionAcquire(_))
+                    | sea_orm::TransactionError::Transaction(DbErr::ConnectionAcquire(_))
+            );
+            if !never_sent {
+                self.ctx.record_lost_claim(process_id, stamp);
+            }
+        }
         let jobs = jobs?;
 
         // Record each claimed row as Dispatched. It stays Dispatched until
@@ -5188,6 +5338,9 @@ impl Worker {
             tokio::time::sleep(nap).await;
         }
 
+        if let Ok(db) = self.ctx.get_db().await {
+            self.recover_lost_claims(db.as_ref()).await;
+        }
         if let Err(e) = self.release_all_claimed_executions(process.id).await {
             warn!("Failed to release claimed executions on shutdown: {}", e);
         }

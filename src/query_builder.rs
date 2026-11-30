@@ -1128,6 +1128,103 @@ pub mod jobs {
 
 pub mod ready_executions {
     use super::*;
+
+    /// PostgreSQL only: claim up to `limit` ready executions in one
+    /// autocommitted statement — lock them (`FOR UPDATE SKIP LOCKED`), delete
+    /// them from ready and insert their claims — and return the claims in
+    /// `(priority, job_id)` order.
+    ///
+    /// The same rows, locks and order as the transactional claim's
+    /// `find_many_for_update` + `insert_all_returning` + `delete_by_ids` for
+    /// one poll over all queues (`queue_name = None`) or one queue, without
+    /// the BEGIN/COMMIT and per-step round trips. Paused queues keep their
+    /// own path: when any pause applies, this claims nothing, so the caller
+    /// falls back to the per-queue polls rather than filtering here.
+    ///
+    /// Returns the claims and whether an all-queue poll was held back by a
+    /// pause. Only then can the per-queue polls find something this did not:
+    /// an empty result otherwise means nothing is ready, and a one-queue poll
+    /// has already applied that queue's pause. The flag comes back as an
+    /// extra row from the same statement, so an idle poll stays one round
+    /// trip.
+    pub async fn claim_postgres<C>(
+        db: &C,
+        table_config: &TableConfig,
+        queue_name: Option<&str>,
+        process_id: Option<i64>,
+        limit: u64,
+        now: chrono::NaiveDateTime,
+    ) -> Result<(Vec<crate::entities::quebec_claimed_executions::Model>, bool), DbErr>
+    where
+        C: ConnectionTrait,
+    {
+        use sea_orm::FromQueryResult;
+
+        let ready = &table_config.ready_executions;
+        let claimed = &table_config.claimed_executions;
+        let pauses = &table_config.pauses;
+
+        let mut values: Vec<Value> = vec![
+            i64::try_from(limit).unwrap_or(i64::MAX).into(),
+            process_id.into(),
+            now.into(),
+        ];
+        let (filter, pause_marker) = match queue_name {
+            Some(queue) => {
+                values.push(queue.into());
+                (
+                    format!(
+                        "queue_name = $4 AND NOT EXISTS (SELECT 1 FROM {pauses} WHERE queue_name = $4)"
+                    ),
+                    String::new(),
+                )
+            }
+            None => (
+                format!("NOT EXISTS (SELECT 1 FROM {pauses})"),
+                format!(
+                    " UNION ALL SELECT NULL, NULL, NULL, NULL, NULL, true \
+                     WHERE EXISTS (SELECT 1 FROM {pauses})"
+                ),
+            ),
+        };
+        let sql = format!(
+            "WITH picked AS ( \
+               SELECT id, job_id, priority FROM {ready} WHERE {filter} \
+               ORDER BY priority ASC, job_id ASC LIMIT $1 FOR UPDATE SKIP LOCKED \
+             ), taken AS ( \
+               DELETE FROM {ready} r WHERE r.id = ANY (ARRAY(SELECT id FROM picked)) \
+               RETURNING r.job_id, r.priority \
+             ), claims AS ( \
+               INSERT INTO {claimed} (job_id, process_id, created_at) \
+               SELECT job_id, $2, $3 FROM taken \
+               RETURNING id, job_id, process_id, created_at \
+             ) \
+             SELECT c.id, c.job_id, c.process_id, c.created_at, t.priority, \
+                    false AS pause_marker \
+             FROM claims c JOIN taken t ON t.job_id = c.job_id\
+             {pause_marker} \
+             ORDER BY pause_marker, priority ASC, job_id ASC"
+        );
+        let rows = db
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                sql,
+                values,
+            ))
+            .await?;
+        let mut paused = false;
+        let mut claims = Vec::with_capacity(rows.len());
+        for row in rows {
+            if row.try_get::<bool>("", "pause_marker")? {
+                paused = true;
+            } else {
+                claims.push(
+                    crate::entities::quebec_claimed_executions::Model::from_query_result(&row, "")?,
+                );
+            }
+        }
+        Ok((claims, paused))
+    }
     use crate::entities::quebec_ready_executions;
 
     /// Insert a ready execution record
@@ -2112,6 +2209,28 @@ pub mod claimed_executions {
             .column(Asterisk)
             .from(table)
             .and_where(Expr::col(col("process_id")).eq(process_id))
+            .to_owned();
+
+        execute_select(db, query).await
+    }
+
+    /// The claims that claim calls of `process_id` wrote with these
+    /// `created_at` stamps (see `AppContext::next_claim_stamp`).
+    pub async fn find_by_process_and_stamp<C>(
+        db: &C,
+        table_config: &TableConfig,
+        process_id: i64,
+        stamps: &[chrono::NaiveDateTime],
+    ) -> Result<Vec<quebec_claimed_executions::Model>, DbErr>
+    where
+        C: ConnectionTrait,
+    {
+        let table = Alias::new(&table_config.claimed_executions);
+        let query = Query::select()
+            .column(Asterisk)
+            .from(table)
+            .and_where(Expr::col(col("process_id")).eq(process_id))
+            .and_where(Expr::col(col("created_at")).is_in(stamps.iter().copied()))
             .to_owned();
 
         execute_select(db, query).await
