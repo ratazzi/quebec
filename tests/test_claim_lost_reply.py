@@ -86,7 +86,14 @@ class _Session:
         threading.Thread(target=self._downstream, daemon=True).start()
 
     def _close(self) -> None:
+        # shutdown() first: on Linux, close() alone neither sends FIN nor
+        # wakes the other relay thread blocked in recv() on the same socket,
+        # so the worker would wait on the cut connection forever.
         for sock in (self.client, self.server):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             try:
                 sock.close()
             except OSError:
