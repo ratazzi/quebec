@@ -4047,6 +4047,12 @@ impl Worker {
 
             match result {
                 Ok((true, released)) => {
+                    // A claim taken through this instance before the worker
+                    // registered (e.g. a discarded `drain_one`) left a
+                    // `Dispatched` entry with no process behind it. The row is
+                    // gone now, so drop the entry too, or it holds one of this
+                    // worker's threads forever in `ledger_active_count`.
+                    self.ctx.ledger_remove(execution_id);
                     crate::core::finish_released_batches(&self.ctx, db.as_ref(), released).await;
                     reclaimed += 1;
                     debug!(
@@ -5396,36 +5402,19 @@ impl Worker {
             return;
         }
 
-        // Also enforce per-process in-flight limit based on claimed_executions.
-        // This is critical for Python queue mode: the bridge thread drains the
-        // Rust channel quickly, so channel capacity alone does not provide backpressure.
-        let process_id = *self.process_id.lock().await;
-        let Some(process_id) = process_id else {
+        // Also cap this process's claims at its thread count. The dispatch
+        // channel alone gives no backpressure in Python queue mode, where the
+        // bridge thread drains it quickly. Like Solid Queue's
+        // `pool.available_capacity`, count in memory: a claimed row is
+        // `Dispatched` in the ledger from the moment its claim commits until
+        // `pick_job` makes it `InFlight`, and leaves the active count once it
+        // finishes. Rows whose cleanup failed (`CleanupPending`) no longer
+        // hold a thread, so, as in Solid Queue, they don't hold capacity.
+        if self.process_id.lock().await.is_none() {
             debug!("[{}] process_id not initialized, skipping claim", source);
             return;
-        };
-
-        let Ok(claim_count_db) = ctx.get_db().await.inspect_err(|e| {
-            warn!("[{}] failed to get DB for claim count: {:?}", source, e);
-        }) else {
-            return;
-        };
-        let in_flight = match query_builder::claimed_executions::count_by_process_id(
-            claim_count_db.as_ref(),
-            &ctx.table_config,
-            process_id,
-        )
-        .await
-        {
-            Ok(count) => count,
-            Err(e) => {
-                warn!(
-                    "[{}] failed to count claimed jobs for process {}: {:?}",
-                    source, process_id, e
-                );
-                return;
-            }
-        };
+        }
+        let in_flight = ctx.ledger_active_count() as u64;
 
         if in_flight >= worker_threads {
             debug!(
