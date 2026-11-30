@@ -502,6 +502,10 @@ pub struct PyQuebec {
     pyqueue_mode: Arc<AtomicBool>,
     handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
     control_plane_router: Arc<tokio::sync::Mutex<Option<axum::Router>>>,
+    /// Whether `db_max_connections` / `QUEBEC_DB_MAX_CONNECTIONS` was set. If
+    /// not, a supervised child sizes its pool for its role (see
+    /// [`PyQuebec::child_pool_size`]).
+    explicit_db_max_connections: bool,
 }
 
 /// Copy a handler list out of its lock, so the handlers run without it held:
@@ -612,6 +616,61 @@ fn resolve_scheduled_at(
 static INSTANCE_MAP: PyOnceLock<RwLock<HashMap<String, Py<PyQuebec>>>> = PyOnceLock::new();
 
 impl PyQuebec {
+    /// Connection pool size for a supervised child of `role`, or `None` to
+    /// keep the configured one.
+    ///
+    /// As in Solid Queue, a process's pool is sized to what it runs: a
+    /// worker's threads each hold a connection while they claim or finish a
+    /// job, and its poll loop and heartbeat take two more (Solid Queue
+    /// recommends `threads <= pool - 2`). A dispatcher or scheduler needs a
+    /// few, like Rails' default pool of 5. A pool left at the 300 default
+    /// grows whenever acquires queue up, e.g. behind concurrency-limit row
+    /// locks, then holds the idle connections for `idle_timeout`, so a few
+    /// workers can take every server connection and starve the rest.
+    ///
+    /// An explicit `db_max_connections` / `QUEBEC_DB_MAX_CONNECTIONS` is
+    /// kept; a worker pool set below `threads + 2` logs a warning.
+    fn child_pool_size(&self, role: &str, slot: usize) -> Option<u32> {
+        if self.ctx.dsn.is_sqlite() {
+            return None;
+        }
+        let needed = match role {
+            "worker" => u32::try_from(self.worker_threads_for_slot(slot))
+                .unwrap_or(u32::MAX)
+                .saturating_add(2),
+            "dispatcher" | "scheduler" => 5,
+            _ => return None,
+        };
+        if !self.explicit_db_max_connections {
+            return Some(needed);
+        }
+        let configured = self.ctx.connect_options.get_max_connections().unwrap_or(0);
+        if role == "worker" && configured < needed {
+            warn!(
+                "db_max_connections={configured} is below this worker's threads + 2 ({needed}): \
+                 its threads will wait on each other for connections"
+            );
+        }
+        None
+    }
+
+    /// The thread count the worker in supervisor `slot` will run with, as
+    /// `apply_worker_config` resolves it from queue.yml.
+    fn worker_threads_for_slot(&self, slot: usize) -> u64 {
+        if self.ctx.has_explicit_worker_threads {
+            return self.ctx.worker_threads;
+        }
+        let env = self.ctx.config_env();
+        crate::config::QueueConfig::find(env.as_deref())
+            .ok()
+            .and_then(|c| c.workers)
+            .and_then(|workers| {
+                slot_to_entry(slot, &workers, |w| w.processes.unwrap_or(1))
+                    .and_then(|(_, _, cfg)| cfg.threads)
+            })
+            .map_or(self.ctx.worker_threads, u64::from)
+    }
+
     /// Run an `admin` operation with the GIL released; its `QuebecError`
     /// surfaces as a Python `RuntimeError`.
     fn run_admin<T, F>(&self, py: Python<'_>, fut: F) -> PyResult<T>
@@ -1026,12 +1085,10 @@ impl PyQuebec {
             "QUEBEC_DB_MIN_CONNECTIONS",
             if is_sqlite { 1 } else { 0 },
         );
-        let max_conns: u32 = extract_kwarg_or_env(
-            kwargs,
-            "db_max_connections",
-            "QUEBEC_DB_MAX_CONNECTIONS",
-            if is_sqlite { 1 } else { 300 },
-        );
+        let explicit_max_conns: Option<u32> =
+            extract_kwarg_or_env_opt(kwargs, "db_max_connections", "QUEBEC_DB_MAX_CONNECTIONS");
+        let explicit_db_max_connections = explicit_max_conns.is_some();
+        let max_conns: u32 = explicit_max_conns.unwrap_or(if is_sqlite { 1 } else { 300 });
         let acquire_timeout: u64 =
             extract_kwarg_or_env(kwargs, "db_acquire_timeout", "QUEBEC_DB_ACQUIRE_TIMEOUT", 5);
         let connect_timeout: u64 =
@@ -1339,6 +1396,7 @@ impl PyQuebec {
             pyqueue_mode: Arc::new(AtomicBool::new(false)),
             handles: Arc::new(Mutex::new(Vec::new())),
             control_plane_router: Arc::new(tokio::sync::Mutex::new(None)),
+            explicit_db_max_connections,
         })
     }
 
@@ -1875,6 +1933,13 @@ impl PyQuebec {
             .load(Ordering::Relaxed)
     }
 
+    /// Test-only: the connection pool's size limit, as `reset_after_fork`
+    /// sized it. Underscore prefix marks this as test-only.
+    #[getter]
+    fn _db_max_connections(&self) -> Option<u32> {
+        self.ctx.connect_options.get_max_connections()
+    }
+
     /// Test-only: true when a `exclusive = True` job currently owns this
     /// worker's exclusive seat. Internally the worker stores the owning
     /// `claimed_executions.id` (or `0` when no exclusive owns), so this is
@@ -1966,7 +2031,18 @@ impl PyQuebec {
     /// Preserved across fork: config, runnables (job class registry),
     /// concurrency_enabled, table_config, and any worker start/stop handlers
     /// the user registered pre-fork.
-    fn reset_after_fork(&mut self, py: Python<'_>) -> PyResult<()> {
+    ///
+    /// The supervisor passes the child's `role` (`"worker"`, `"dispatcher"`,
+    /// `"scheduler"`) and `slot` so the new pool is sized for it, as Solid
+    /// Queue sizes a process's pool to its threads; see
+    /// [`PyQuebec::child_pool_size`].
+    #[pyo3(signature = (role=None, slot=0))]
+    fn reset_after_fork(
+        &mut self,
+        py: Python<'_>,
+        role: Option<&str>,
+        slot: usize,
+    ) -> PyResult<()> {
         // Do NOT call `cancel()` on the inherited tokens. In a forked child
         // the parent's tokio I/O driver is dead (kqueue fds are per-process on
         // Darwin/Linux) and any waker fired by a CancellationToken wake path
@@ -2011,11 +2087,18 @@ impl PyQuebec {
                 })?,
         );
 
-        // Reconnect the database pool using the preserved connect options.
-        let opt = self.ctx.connect_options.clone();
+        // Reconnect the database pool using the preserved connect options,
+        // sized for the child's role.
+        let mut opt = self.ctx.connect_options.clone();
+        if let Some(size) = role.and_then(|role| self.child_pool_size(role, slot)) {
+            opt.max_connections(size);
+            if opt.get_min_connections().is_some_and(|min| min > size) {
+                opt.min_connections(size);
+            }
+        }
         let new_db = py.detach(|| -> PyResult<Arc<DatabaseConnection>> {
             new_rt
-                .block_on(async { Database::connect(opt).await })
+                .block_on(async { Database::connect(opt.clone()).await })
                 .map(Arc::new)
                 .map_err(|e| {
                     pyo3::exceptions::PyConnectionError::new_err(format!(
@@ -2026,10 +2109,11 @@ impl PyQuebec {
 
         // Build a new AppContext that preserves config/registries but uses the
         // new db pool, runtime handle, and fresh cancellation tokens.
-        let new_ctx = Arc::new(
-            self.ctx
-                .fork_clone(Some(new_db.clone()), new_rt.handle().clone()),
-        );
+        let mut new_inner = self
+            .ctx
+            .fork_clone(Some(new_db.clone()), new_rt.handle().clone());
+        new_inner.connect_options = opt;
+        let new_ctx = Arc::new(new_inner);
 
         // Swap in the new runtime + ctx + wrappers, then LEAK the old ones.
         // Dropping the old `Arc<Runtime>` would run tokio's shutdown path
