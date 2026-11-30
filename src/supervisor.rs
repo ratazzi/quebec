@@ -128,7 +128,15 @@ impl Supervisor {
         }
         let mut pruned = 0usize;
         for p in stale {
-            match fail_claimed_by_process_id_inner(&self.ctx, db.as_ref(), p.id, None).await {
+            // Solid Queue's ProcessPrunedError: the row was reaped for a stale
+            // heartbeat, not seen exiting, so say when it was last heard from.
+            let reason = format!(
+                "Process was found dead and pruned (last heartbeat at: {})",
+                p.last_heartbeat_at
+            );
+            match fail_claimed_by_process_id_inner(&self.ctx, db.as_ref(), p.id, Some(&reason))
+                .await
+            {
                 Ok((_, deleted)) => pruned += deleted as usize,
                 Err(e) => warn!(
                     "Supervisor maintenance: failed to prune process {}: {}",
@@ -184,6 +192,13 @@ impl Supervisor {
     }
 }
 
+/// Error recorded on the claimed executions of a child that died without
+/// a more specific reason. The hostname is optional on the process row.
+fn crashed_message(process_id: i64, pid: i32, hostname: Option<&str>) -> String {
+    let host = hostname.map(|h| format!(", host={h}")).unwrap_or_default();
+    format!("Child process {process_id} (pid={pid}{host}) crashed")
+}
+
 async fn fail_claimed_by_process_id_inner(
     ctx: &Arc<AppContext>,
     db: &DatabaseConnection,
@@ -203,12 +218,10 @@ async fn fail_claimed_by_process_id_inner(
         }
     };
 
-    let error_msg = match reason {
-        Some(reason) => reason.to_string(),
-        None => format!(
-            "Child process {process_id} (pid={process_pid}, host={process_hostname:?}) crashed"
-        ),
-    };
+    let error_msg = reason.map_or_else(
+        || crashed_message(process_id, process_pid, process_hostname.as_deref()),
+        str::to_string,
+    );
 
     let claimed =
         query_builder::claimed_executions::find_by_process_id(db, &table_config, process_id)
@@ -266,5 +279,22 @@ impl ProcessTrait for Supervisor {
 
     fn process_info(&self) -> ProcessInfo {
         ProcessInfo::new("Supervisor", "supervisor")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::crashed_message;
+
+    #[test]
+    fn crashed_message_prints_hostname_without_option_wrapper() {
+        assert_eq!(
+            crashed_message(7, 4242, Some("web-1")),
+            "Child process 7 (pid=4242, host=web-1) crashed"
+        );
+        assert_eq!(
+            crashed_message(7, 4242, None),
+            "Child process 7 (pid=4242) crashed"
+        );
     }
 }
