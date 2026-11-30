@@ -104,3 +104,15 @@ def test_explicit_pool_size_is_kept(queue_yml, db_url, test_prefix):
         assert _pool_size_in_child(qc, "dispatcher", 0) == 50
     finally:
         qc.close()
+
+
+def test_explicit_minimum_raises_the_computed_cap(queue_yml, db_url, test_prefix):
+    # Only the 300 default is replaced: a minimum the user set still holds.
+    if _is_sqlite(db_url):
+        pytest.skip("SQLite keeps its single connection")
+    qc = _quebec(db_url, test_prefix, worker_threads=3, db_min_connections=12)
+    try:
+        assert _pool_size_in_child(qc, "worker", 0) == 12
+        assert _pool_size_in_child(qc, "dispatcher", 0) == 12
+    finally:
+        qc.close()

@@ -2090,11 +2090,10 @@ impl PyQuebec {
         // Reconnect the database pool using the preserved connect options,
         // sized for the child's role.
         let mut opt = self.ctx.connect_options.clone();
+        // The computed size only replaces the 300 default; a minimum the user
+        // asked for still holds, so the cap never drops below it.
         if let Some(size) = role.and_then(|role| self.child_pool_size(role, slot)) {
-            opt.max_connections(size);
-            if opt.get_min_connections().is_some_and(|min| min > size) {
-                opt.min_connections(size);
-            }
+            opt.max_connections(std::cmp::max(size, opt.get_min_connections().unwrap_or(0)));
         }
         let new_db = py.detach(|| -> PyResult<Arc<DatabaseConnection>> {
             new_rt
