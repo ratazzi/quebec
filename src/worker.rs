@@ -1981,6 +1981,38 @@ impl Execution {
                 }
             }
 
+            // The common case — a successful, kept job outside any batch,
+            // retry or queue limit — finishes in one autocommitted statement
+            // on PostgreSQL instead of BEGIN/UPDATE/DELETE/COMMIT.
+            if !failed
+                && retry_job_data.is_none()
+                && job.batch_id.is_none()
+                && preserve_finished_jobs
+                && !ctx.experimental_queue_concurrency.contains_key(&queue_name)
+                && db.get_database_backend() == sea_orm::DbBackend::Postgres
+            {
+                transaction_result = match query_builder::claimed_executions::finish_job_postgres(
+                    db.as_ref(),
+                    &table_config_orig,
+                    claimed_id,
+                )
+                .await
+                {
+                    Ok(true) => Ok((false, None)),
+                    // Same as the transactional path's delete of 0 rows: the
+                    // claim is gone, nothing was written.
+                    Ok(false) => Err(TransactionError::Transaction(DbErr::Custom(
+                        "Claimed job not found".into(),
+                    ))),
+                    Err(e) => Err(TransactionError::Transaction(e)),
+                };
+                if transaction_result.is_ok() {
+                    finalized_here = true;
+                    break;
+                }
+                continue;
+            }
+
             let retry_job_data = retry_job_data.clone();
             let table_config = table_config_orig.clone();
             let job = job.clone();
@@ -4197,6 +4229,12 @@ impl Worker {
 
             match result {
                 Ok((true, released)) => {
+                    // A claim taken through this instance before the worker
+                    // registered (e.g. a discarded `drain_one`) left a
+                    // `Dispatched` entry with no process behind it. The row is
+                    // gone now, so drop the entry too, or it holds one of this
+                    // worker's threads forever in `ledger_active_count`.
+                    self.ctx.ledger_remove(execution_id);
                     crate::core::finish_released_batches(&self.ctx, db.as_ref(), released).await;
                     reclaimed += 1;
                     debug!(
@@ -4874,9 +4912,17 @@ impl Worker {
     }
 
     /// Give `job`'s concurrency slot back, then release the next blocked job,
-    /// each in a transaction of its own, after the job's outcome has
-    /// committed (Solid Queue's `unblock_next_blocked_job`: `Semaphore.signal`,
-    /// then `BlockedExecution.release_one`, run outside `finalize`).
+    /// after the job's outcome has committed (Solid Queue's
+    /// `unblock_next_blocked_job`: `Semaphore.signal`, then
+    /// `BlockedExecution.release_one`, run outside `finalize`).
+    ///
+    /// The slot goes back in an autocommitted statement, as Solid Queue's
+    /// `update_all`, not an explicit transaction: the semaphore row is the
+    /// hottest row under concurrency limits, and BEGIN/UPDATE/COMMIT kept it
+    /// locked across two more client round trips while other jobs of the key
+    /// queued on it. Only a legacy release by key, which takes two
+    /// statements, keeps its transaction. The next blocked job is released
+    /// in a transaction of its own.
     ///
     /// Releasing the blocked job while still holding the semaphore row would
     /// lock the two rows in the reverse of `qc.unblock` and the dispatcher
@@ -4895,15 +4941,31 @@ impl Worker {
         let Some(key) = job.concurrency_key.as_deref().filter(|k| !k.is_empty()) else {
             return;
         };
-        let txn_ctx = ctx.clone();
-        let txn_job = job.clone();
-        let released = db
-            .transaction::<_, bool, DbErr>(|txn| {
+        // A job enqueued before semaphore ids were recorded releases by key
+        // in two statements: increment, then, if that missed, refresh
+        // `expires_at`. Keep those in one transaction so that on SQLite no
+        // other writer can recreate the key's semaphore in between and have
+        // its expiry overwritten. Releases by id are one statement and
+        // autocommit.
+        let legacy = matches!(
+            crate::concurrency_lock::ConcurrencyLock::read(job.arguments.as_deref()),
+            crate::concurrency_lock::ConcurrencyLock::NotRecorded
+        );
+        let released = if legacy {
+            let (txn_ctx, txn_job) = (ctx.clone(), job.clone());
+            db.transaction::<_, bool, DbErr>(|txn| {
                 Box::pin(
                     async move { Self::release_concurrency_slot(&txn_ctx, txn, &txn_job).await },
                 )
             })
-            .await;
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Connection(e)
+                | sea_orm::TransactionError::Transaction(e) => e,
+            })
+        } else {
+            Self::release_concurrency_slot(ctx, db, job).await
+        };
         match released {
             Ok(true) => Self::release_next_blocked_job(ctx, db, key).await,
             Ok(false) => {}
@@ -5549,39 +5611,19 @@ impl Worker {
             return;
         }
 
-        // Also enforce per-process in-flight limit based on claimed_executions.
-        // This is critical for Python queue mode: the bridge thread drains the
-        // Rust channel quickly, so channel capacity alone does not provide backpressure.
-        let process_id = *self.process_id.lock().await;
-        let Some(process_id) = process_id else {
+        // Also cap this process's claims at its thread count. The dispatch
+        // channel alone gives no backpressure in Python queue mode, where the
+        // bridge thread drains it quickly. Like Solid Queue's
+        // `pool.available_capacity`, count in memory: a claimed row is
+        // `Dispatched` in the ledger from the moment its claim commits until
+        // `pick_job` makes it `InFlight`, and leaves the active count once it
+        // finishes. Rows whose cleanup failed (`CleanupPending`) no longer
+        // hold a thread, so, as in Solid Queue, they don't hold capacity.
+        if self.process_id.lock().await.is_none() {
             debug!("[{}] process_id not initialized, skipping claim", source);
             return;
-        };
-
-        let Ok(claim_count_db) = ctx.get_db().await.inspect_err(|e| {
-            warn!("[{}] failed to get DB for claim count: {:?}", source, e);
-        }) else {
-            return;
-        };
-        // Before counting: a lost claim's rows are this process's too, and
-        // left in place they would fill the count and stop every later claim.
-        self.recover_lost_claims(claim_count_db.as_ref()).await;
-        let in_flight = match query_builder::claimed_executions::count_by_process_id(
-            claim_count_db.as_ref(),
-            &ctx.table_config,
-            process_id,
-        )
-        .await
-        {
-            Ok(count) => count,
-            Err(e) => {
-                warn!(
-                    "[{}] failed to count claimed jobs for process {}: {:?}",
-                    source, process_id, e
-                );
-                return;
-            }
-        };
+        }
+        let in_flight = ctx.ledger_active_count() as u64;
 
         if in_flight >= worker_threads {
             debug!(
@@ -5648,15 +5690,13 @@ impl Worker {
                 self.stash_dispatch_retry(claimed.clone()).await;
                 return;
             };
-            // Use a single quick transaction to fetch all job data
-            let jobs_result = processing_db
-                .transaction::<_, Vec<quebec_jobs::Model>, DbErr>(|txn| {
-                    let table_config = table_config.clone();
-                    Box::pin(async move {
-                        query_builder::jobs::find_by_ids(txn, &table_config, job_ids).await
-                    })
-                })
-                .await;
+            // One SELECT, outside any transaction: a single statement already
+            // reads one consistent snapshot, and it neither locks nor writes,
+            // so BEGIN/COMMIT around it only cost two more round trips per
+            // claimed batch.
+            let jobs_result =
+                query_builder::jobs::find_by_ids(processing_db.as_ref(), &table_config, job_ids)
+                    .await;
 
             match jobs_result {
                 Ok(jobs) => jobs,

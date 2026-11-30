@@ -344,6 +344,7 @@ where
 pub mod jobs {
     use super::*;
     use crate::entities::quebec_jobs;
+    use chrono::SubsecRound;
 
     /// Find a job by ID
     pub async fn find_by_id<C>(
@@ -841,8 +842,54 @@ pub mod jobs {
         pub batch_id: Option<i64>,
     }
 
+    /// Map `RETURNING id, active_job_id` rows back onto the input rows.
+    /// PostgreSQL and SQLite return rows in VALUES order in practice, but SQL
+    /// does not promise it, so the order is checked against active_job_id and
+    /// a lookup is used when it differs.
+    fn ids_in_input_order(
+        rows: &[BulkJobRow],
+        returned: &[(i64, Option<String>)],
+    ) -> Result<Vec<i64>, DbErr> {
+        if returned.len() != rows.len() {
+            return Err(DbErr::Custom(format!(
+                "bulk insert returned {} rows for {} jobs",
+                returned.len(),
+                rows.len()
+            )));
+        }
+        let in_order = rows
+            .iter()
+            .zip(returned)
+            .all(|(row, (_, aj))| aj.as_deref() == Some(row.active_job_id.as_str()));
+        if in_order {
+            return Ok(returned.iter().map(|(id, _)| *id).collect());
+        }
+        let by_active_job_id: std::collections::HashMap<&str, i64> = returned
+            .iter()
+            .filter_map(|(id, aj)| aj.as_deref().map(|aj| (aj, *id)))
+            .collect();
+        if by_active_job_id.len() != rows.len() {
+            return Err(DbErr::Custom(
+                "bulk insert returned rows out of order with non-unique active_job_id".into(),
+            ));
+        }
+        rows.iter()
+            .map(|row| {
+                by_active_job_id
+                    .get(row.active_job_id.as_str())
+                    .copied()
+                    .ok_or_else(|| {
+                        DbErr::Custom(format!(
+                            "bulk insert returned no id for active_job_id {}",
+                            row.active_job_id
+                        ))
+                    })
+            })
+            .collect()
+    }
+
     /// Bulk insert jobs and return inserted models.
-    /// PostgreSQL/SQLite: uses RETURNING *.
+    /// PostgreSQL/SQLite: uses RETURNING id, active_job_id; other columns come from `rows`.
     /// MySQL: INSERT then SELECT by active_job_id batch.
     /// SQLite: auto-chunks at 111 rows (9 cols * 111 = 999).
     pub async fn insert_all_returning<C>(
@@ -912,12 +959,46 @@ pub mod jobs {
 
             match Dialect::from(backend) {
                 Dialect::Postgres | Dialect::Sqlite => {
-                    query.returning(Returning::new().all());
+                    // The database generates only `id`; every other column is
+                    // a value sent in this statement. Returning `id,
+                    // active_job_id` instead of `*` keeps `arguments` off the
+                    // wire and lets rows be matched by active_job_id.
+                    query.returning(Returning::new().columns([col("id"), col("active_job_id")]));
                     let (sql, values) = build_insert_sql(backend, &query);
                     let stmt = Statement::from_sql_and_values(backend, &sql, values);
-                    let models: Vec<quebec_jobs::Model> =
-                        quebec_jobs::Model::find_by_statement(stmt).all(db).await?;
-                    all_models.extend(models);
+                    let returned = db
+                        .query_all_raw(stmt)
+                        .await?
+                        .iter()
+                        .map(|r| {
+                            Ok((
+                                r.try_get::<i64>("", "id")?,
+                                r.try_get::<Option<String>>("", "active_job_id")?,
+                            ))
+                        })
+                        .collect::<Result<Vec<_>, DbErr>>()?;
+                    let ids = ids_in_input_order(chunk, &returned)?;
+                    // PostgreSQL stores timestamps at microsecond precision
+                    // (sqlx truncates on encode); mirror that so the models
+                    // equal what a `RETURNING *` would have read back.
+                    let stored = |t: chrono::NaiveDateTime| match Dialect::from(backend) {
+                        Dialect::Postgres => t.trunc_subsecs(6),
+                        _ => t,
+                    };
+                    all_models.extend(chunk.iter().zip(ids).map(|(row, id)| quebec_jobs::Model {
+                        id,
+                        queue_name: row.queue_name.clone(),
+                        class_name: row.class_name.clone(),
+                        arguments: row.arguments.clone(),
+                        priority: row.priority,
+                        active_job_id: Some(row.active_job_id.clone()),
+                        scheduled_at: row.scheduled_at.map(stored),
+                        finished_at: None,
+                        concurrency_key: row.concurrency_key.clone(),
+                        created_at: stored(now),
+                        updated_at: stored(now),
+                        batch_id: row.batch_id,
+                    }));
                 }
                 Dialect::MySql => {
                     // MySQL doesn't support RETURNING.  SQLAlchemy's approach is
@@ -1780,6 +1861,40 @@ pub mod ready_executions {
 pub mod claimed_executions {
     use super::*;
     use crate::entities::quebec_claimed_executions;
+
+    /// PostgreSQL only: finish a successful job in one autocommitted
+    /// statement, deleting its claim and setting `finished_at` together.
+    ///
+    /// Equivalent to Solid Queue's `transaction { job.finished!; destroy! }`
+    /// on the claim, without BEGIN/COMMIT round trips. The claim's delete is
+    /// the ownership gate: if the row is already gone, the job's row is left
+    /// alone and this returns `false`, like a delete of 0 rows rolling back
+    /// the transactional path.
+    pub async fn finish_job_postgres<C>(
+        db: &C,
+        table_config: &TableConfig,
+        claimed_id: i64,
+    ) -> Result<bool, DbErr>
+    where
+        C: ConnectionTrait,
+    {
+        let now = chrono::Utc::now().naive_utc();
+        let sql = format!(
+            "WITH claim AS (DELETE FROM {claimed} WHERE id = $1 RETURNING job_id) \
+             UPDATE {jobs} SET finished_at = $2, updated_at = $2 \
+             WHERE id = (SELECT job_id FROM claim) RETURNING id",
+            claimed = table_config.claimed_executions,
+            jobs = table_config.jobs,
+        );
+        let row = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                sql,
+                vec![claimed_id.into(), now.into()],
+            ))
+            .await?;
+        Ok(row.is_some())
+    }
 
     /// Insert a claimed execution record
     pub async fn insert<C>(

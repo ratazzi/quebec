@@ -502,6 +502,10 @@ pub struct PyQuebec {
     pyqueue_mode: Arc<AtomicBool>,
     handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
     control_plane_router: Arc<tokio::sync::Mutex<Option<axum::Router>>>,
+    /// Whether `db_max_connections` / `QUEBEC_DB_MAX_CONNECTIONS` was set. If
+    /// not, a supervised child sizes its pool for its role (see
+    /// [`PyQuebec::child_pool_size`]).
+    explicit_db_max_connections: bool,
 }
 
 /// Copy a handler list out of its lock, so the handlers run without it held:
@@ -547,6 +551,42 @@ fn enqueue_error_to_py(e: crate::error::QuebecError) -> PyErr {
 
 fn is_job_builder_internal_kwarg(key: &str) -> bool {
     JOB_BUILDER_INTERNAL_KWARGS.contains(&key)
+}
+
+/// A job class's queue declaration: a fixed name, or a callable that picks
+/// the queue from each job's arguments.
+enum ClassQueue {
+    Static(String),
+    Callable(Py<PyAny>),
+}
+
+/// The class-level attributes enqueue reads from a job class. Resolving them
+/// costs several `getattr`s, and each fallback (`queue` before `queue_as`,
+/// `priority` before `queue_with_priority`) raises and catches an
+/// `AttributeError`, so bulk enqueue resolves them once per class.
+struct ClassAttrs {
+    class_name: String,
+    queue: ClassQueue,
+    priority: i32,
+}
+
+impl ClassAttrs {
+    fn resolve(py: Python<'_>, job_class: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let class_name = job_class.cast::<PyType>()?.qualname()?.to_string();
+        let queue = match crate::utils::lookup_class_queue(job_class, py)? {
+            Some((attr, _)) if attr.is_callable() => ClassQueue::Callable(attr.unbind()),
+            Some((attr, attr_name)) => ClassQueue::Static(crate::utils::extract_queue_name_attr(
+                job_class, &attr, attr_name,
+            )?),
+            None => ClassQueue::Static("default".to_string()),
+        };
+        let priority = crate::utils::extract_class_priority(job_class, py)?;
+        Ok(Self {
+            class_name,
+            queue,
+            priority,
+        })
+    }
 }
 
 /// Resolve `wait` / `wait_until` options from a Python dict into an optional
@@ -612,6 +652,61 @@ fn resolve_scheduled_at(
 static INSTANCE_MAP: PyOnceLock<RwLock<HashMap<String, Py<PyQuebec>>>> = PyOnceLock::new();
 
 impl PyQuebec {
+    /// Connection pool size for a supervised child of `role`, or `None` to
+    /// keep the configured one.
+    ///
+    /// As in Solid Queue, a process's pool is sized to what it runs: a
+    /// worker's threads each hold a connection while they claim or finish a
+    /// job, and its poll loop and heartbeat take two more (Solid Queue
+    /// recommends `threads <= pool - 2`). A dispatcher or scheduler needs a
+    /// few, like Rails' default pool of 5. A pool left at the 300 default
+    /// grows whenever acquires queue up, e.g. behind concurrency-limit row
+    /// locks, then holds the idle connections for `idle_timeout`, so a few
+    /// workers can take every server connection and starve the rest.
+    ///
+    /// An explicit `db_max_connections` / `QUEBEC_DB_MAX_CONNECTIONS` is
+    /// kept; a worker pool set below `threads + 2` logs a warning.
+    fn child_pool_size(&self, role: &str, slot: usize) -> Option<u32> {
+        if self.ctx.dsn.is_sqlite() {
+            return None;
+        }
+        let needed = match role {
+            "worker" => u32::try_from(self.worker_threads_for_slot(slot))
+                .unwrap_or(u32::MAX)
+                .saturating_add(2),
+            "dispatcher" | "scheduler" => 5,
+            _ => return None,
+        };
+        if !self.explicit_db_max_connections {
+            return Some(needed);
+        }
+        let configured = self.ctx.connect_options.get_max_connections().unwrap_or(0);
+        if role == "worker" && configured < needed {
+            warn!(
+                "db_max_connections={configured} is below this worker's threads + 2 ({needed}): \
+                 its threads will wait on each other for connections"
+            );
+        }
+        None
+    }
+
+    /// The thread count the worker in supervisor `slot` will run with, as
+    /// `apply_worker_config` resolves it from queue.yml.
+    fn worker_threads_for_slot(&self, slot: usize) -> u64 {
+        if self.ctx.has_explicit_worker_threads {
+            return self.ctx.worker_threads;
+        }
+        let env = self.ctx.config_env();
+        crate::config::QueueConfig::find(env.as_deref())
+            .ok()
+            .and_then(|c| c.workers)
+            .and_then(|workers| {
+                slot_to_entry(slot, &workers, |w| w.processes.unwrap_or(1))
+                    .and_then(|(_, _, cfg)| cfg.threads)
+            })
+            .map_or(self.ctx.worker_threads, u64::from)
+    }
+
     /// Run an `admin` operation with the GIL released; its `QuebecError`
     /// surfaces as a Python `RuntimeError`.
     fn run_admin<T, F>(&self, py: Python<'_>, fut: F) -> PyResult<T>
@@ -742,11 +837,34 @@ impl PyQuebec {
         options: &Bound<'_, PyDict>,
         resolve_concurrency: bool,
     ) -> PyResult<PreparedJob> {
-        // Extract class attributes (same as perform_later)
-        let class_name = job_class.cast::<PyType>()?.qualname()?.to_string();
+        let attrs = ClassAttrs::resolve(py, job_class)?;
+        self.prepare_with_class(
+            py,
+            &attrs,
+            args_bound,
+            kwargs_bound,
+            options,
+            resolve_concurrency,
+        )
+    }
 
-        let queue_name = match crate::utils::lookup_class_queue(&job_class, py)? {
-            Some((attr, _)) if attr.is_callable() => {
+    /// `prepare_descriptor` with the class attributes already resolved, so
+    /// bulk enqueue looks them up once per class instead of once per job.
+    fn prepare_with_class(
+        &self,
+        py: Python<'_>,
+        attrs: &ClassAttrs,
+        args_bound: &Bound<'_, PyTuple>,
+        kwargs_bound: &Bound<'_, PyDict>,
+        options: &Bound<'_, PyDict>,
+        resolve_concurrency: bool,
+    ) -> PyResult<PreparedJob> {
+        let class_name = attrs.class_name.clone();
+        let priority = attrs.priority;
+
+        let queue_name = match &attrs.queue {
+            ClassQueue::Callable(attr) => {
+                let attr = attr.bind(py);
                 // Filter out internal _-prefixed kwargs for consistency with perform_later
                 let filtered = PyDict::new(py);
                 for (key, value) in kwargs_bound.iter() {
@@ -769,13 +887,8 @@ impl PyQuebec {
                     name
                 }
             }
-            Some((attr, attr_name)) => {
-                crate::utils::extract_queue_name_attr(&job_class, &attr, attr_name)?
-            }
-            None => "default".to_string(),
+            ClassQueue::Static(name) => name.clone(),
         };
-
-        let priority = crate::utils::extract_class_priority(&job_class, py)?;
 
         // Apply option overrides
         let queue_name = options
@@ -1026,12 +1139,10 @@ impl PyQuebec {
             "QUEBEC_DB_MIN_CONNECTIONS",
             if is_sqlite { 1 } else { 0 },
         );
-        let max_conns: u32 = extract_kwarg_or_env(
-            kwargs,
-            "db_max_connections",
-            "QUEBEC_DB_MAX_CONNECTIONS",
-            if is_sqlite { 1 } else { 300 },
-        );
+        let explicit_max_conns: Option<u32> =
+            extract_kwarg_or_env_opt(kwargs, "db_max_connections", "QUEBEC_DB_MAX_CONNECTIONS");
+        let explicit_db_max_connections = explicit_max_conns.is_some();
+        let max_conns: u32 = explicit_max_conns.unwrap_or(if is_sqlite { 1 } else { 300 });
         let acquire_timeout: u64 =
             extract_kwarg_or_env(kwargs, "db_acquire_timeout", "QUEBEC_DB_ACQUIRE_TIMEOUT", 5);
         let connect_timeout: u64 =
@@ -1339,6 +1450,7 @@ impl PyQuebec {
             pyqueue_mode: Arc::new(AtomicBool::new(false)),
             handles: Arc::new(Mutex::new(Vec::new())),
             control_plane_router: Arc::new(tokio::sync::Mutex::new(None)),
+            explicit_db_max_connections,
         })
     }
 
@@ -1875,6 +1987,13 @@ impl PyQuebec {
             .load(Ordering::Relaxed)
     }
 
+    /// Test-only: the connection pool's size limit, as `reset_after_fork`
+    /// sized it. Underscore prefix marks this as test-only.
+    #[getter]
+    fn _db_max_connections(&self) -> Option<u32> {
+        self.ctx.connect_options.get_max_connections()
+    }
+
     /// Test-only: true when a `exclusive = True` job currently owns this
     /// worker's exclusive seat. Internally the worker stores the owning
     /// `claimed_executions.id` (or `0` when no exclusive owns), so this is
@@ -1966,7 +2085,18 @@ impl PyQuebec {
     /// Preserved across fork: config, runnables (job class registry),
     /// concurrency_enabled, table_config, and any worker start/stop handlers
     /// the user registered pre-fork.
-    fn reset_after_fork(&mut self, py: Python<'_>) -> PyResult<()> {
+    ///
+    /// The supervisor passes the child's `role` (`"worker"`, `"dispatcher"`,
+    /// `"scheduler"`) and `slot` so the new pool is sized for it, as Solid
+    /// Queue sizes a process's pool to its threads; see
+    /// [`PyQuebec::child_pool_size`].
+    #[pyo3(signature = (role=None, slot=0))]
+    fn reset_after_fork(
+        &mut self,
+        py: Python<'_>,
+        role: Option<&str>,
+        slot: usize,
+    ) -> PyResult<()> {
         // Do NOT call `cancel()` on the inherited tokens. In a forked child
         // the parent's tokio I/O driver is dead (kqueue fds are per-process on
         // Darwin/Linux) and any waker fired by a CancellationToken wake path
@@ -2011,11 +2141,17 @@ impl PyQuebec {
                 })?,
         );
 
-        // Reconnect the database pool using the preserved connect options.
-        let opt = self.ctx.connect_options.clone();
+        // Reconnect the database pool using the preserved connect options,
+        // sized for the child's role.
+        let mut opt = self.ctx.connect_options.clone();
+        // The computed size only replaces the 300 default; a minimum the user
+        // asked for still holds, so the cap never drops below it.
+        if let Some(size) = role.and_then(|role| self.child_pool_size(role, slot)) {
+            opt.max_connections(std::cmp::max(size, opt.get_min_connections().unwrap_or(0)));
+        }
         let new_db = py.detach(|| -> PyResult<Arc<DatabaseConnection>> {
             new_rt
-                .block_on(async { Database::connect(opt).await })
+                .block_on(async { Database::connect(opt.clone()).await })
                 .map(Arc::new)
                 .map_err(|e| {
                     pyo3::exceptions::PyConnectionError::new_err(format!(
@@ -2026,10 +2162,11 @@ impl PyQuebec {
 
         // Build a new AppContext that preserves config/registries but uses the
         // new db pool, runtime handle, and fresh cancellation tokens.
-        let new_ctx = Arc::new(
-            self.ctx
-                .fork_clone(Some(new_db.clone()), new_rt.handle().clone()),
-        );
+        let mut new_inner = self
+            .ctx
+            .fork_clone(Some(new_db.clone()), new_rt.handle().clone());
+        new_inner.connect_options = opt;
+        let new_ctx = Arc::new(new_inner);
 
         // Swap in the new runtime + ctx + wrappers, then LEAK the old ones.
         // Dropping the old `Arc<Runtime>` would run tokio's shutdown path
@@ -3002,15 +3139,25 @@ impl PyQuebec {
         let context_batch_id = current_batch_id(py)?;
 
         // Phase 1 (GIL held): extract everything from Python JobDescriptor objects
+        // A bulk call usually carries thousands of jobs of a few classes, so
+        // class attributes are resolved once per class. The descriptor list
+        // keeps each class alive, so its address is a stable key.
+        let mut classes: HashMap<usize, ClassAttrs> = HashMap::new();
         let mut prepared: Vec<PreparedJob> = Vec::with_capacity(descriptors.len());
         for item in descriptors.iter() {
             let job_class = item.getattr("job_class")?;
             let py_args = item.getattr("args")?;
             let py_kwargs = item.getattr("kwargs")?;
             let py_options = item.getattr("options")?;
-            let mut job = self.prepare_descriptor(
+            let attrs = match classes.entry(job_class.as_ptr() as usize) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(ClassAttrs::resolve(py, &job_class)?)
+                }
+            };
+            let mut job = self.prepare_with_class(
                 py,
-                &job_class,
+                attrs,
                 py_args.cast::<PyTuple>()?,
                 py_kwargs.cast::<PyDict>()?,
                 py_options.cast::<PyDict>()?,

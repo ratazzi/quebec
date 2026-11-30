@@ -1037,7 +1037,9 @@ class Supervisor:
                 # same queue.yml, forks again, ad infinitum).
                 os.environ.pop("QUEBEC_SUPERVISOR", None)
 
-                self.qc.reset_after_fork()
+                # The role and slot size the child's connection pool to what
+                # it runs (threads + 2 for a worker), as in Solid Queue.
+                self.qc.reset_after_fork(role, index)
                 # Record ppid so role loops self-terminate if supervisor dies.
                 self.qc.watch_parent_pid()
 

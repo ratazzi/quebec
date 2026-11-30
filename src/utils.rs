@@ -18,9 +18,19 @@ pub fn ticker(period: std::time::Duration) -> tokio::time::Interval {
     tokio::time::interval(period.max(std::time::Duration::from_millis(1)))
 }
 
-/// Generate a 12-character lowercase alphanumeric job ID using nanoid
+/// Generate a 12-character lowercase alphanumeric job ID using nanoid.
+///
+/// Draws from `rand::thread_rng` rather than nanoid's default, which seeds a
+/// fresh `StdRng` from the OS for every id (a `getentropy` syscall per job,
+/// visible in bulk enqueue profiles). `thread_rng` is a CSPRNG reseeded from
+/// the OS periodically and after `fork`, so forked workers do not repeat ids.
 pub fn generate_job_id() -> String {
-    nanoid::nanoid!(12, &NANOID_ALPHABET)
+    nanoid::nanoid!(12, &NANOID_ALPHABET, |size| {
+        use rand::Rng;
+        let mut bytes = vec![0u8; size];
+        rand::thread_rng().fill(&mut bytes[..]);
+        bytes
+    })
 }
 
 /// Read a job class's queue priority, preferring the Pythonic `priority` attribute
