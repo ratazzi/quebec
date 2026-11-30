@@ -4732,9 +4732,9 @@ impl Worker {
     /// `update_all`, not an explicit transaction: the semaphore row is the
     /// hottest row under concurrency limits, and BEGIN/UPDATE/COMMIT kept it
     /// locked across two more client round trips while other jobs of the key
-    /// queued on it. The increment is atomic on its own; when it changes no
-    /// row, the follow-up that only refreshes `expires_at` is idempotent.
-    /// The next blocked job is released in a transaction of its own.
+    /// queued on it. Only a legacy release by key, which takes two
+    /// statements, keeps its transaction. The next blocked job is released
+    /// in a transaction of its own.
     ///
     /// Releasing the blocked job while still holding the semaphore row would
     /// lock the two rows in the reverse of `qc.unblock` and the dispatcher
@@ -4753,7 +4753,32 @@ impl Worker {
         let Some(key) = job.concurrency_key.as_deref().filter(|k| !k.is_empty()) else {
             return;
         };
-        match Self::release_concurrency_slot(ctx, db, job).await {
+        // A job enqueued before semaphore ids were recorded releases by key
+        // in two statements: increment, then, if that missed, refresh
+        // `expires_at`. Keep those in one transaction so that on SQLite no
+        // other writer can recreate the key's semaphore in between and have
+        // its expiry overwritten. Releases by id are one statement and
+        // autocommit.
+        let legacy = matches!(
+            crate::concurrency_lock::ConcurrencyLock::read(job.arguments.as_deref()),
+            crate::concurrency_lock::ConcurrencyLock::NotRecorded
+        );
+        let released = if legacy {
+            let (txn_ctx, txn_job) = (ctx.clone(), job.clone());
+            db.transaction::<_, bool, DbErr>(|txn| {
+                Box::pin(
+                    async move { Self::release_concurrency_slot(&txn_ctx, txn, &txn_job).await },
+                )
+            })
+            .await
+            .map_err(|e| match e {
+                sea_orm::TransactionError::Connection(e)
+                | sea_orm::TransactionError::Transaction(e) => e,
+            })
+        } else {
+            Self::release_concurrency_slot(ctx, db, job).await
+        };
+        match released {
             Ok(true) => Self::release_next_blocked_job(ctx, db, key).await,
             Ok(false) => {}
             Err(e) => warn!(
