@@ -1110,7 +1110,7 @@ pub mod ready_executions {
                SELECT id, job_id, priority FROM {ready} WHERE {filter} \
                ORDER BY priority ASC, job_id ASC LIMIT $1 FOR UPDATE SKIP LOCKED \
              ), taken AS ( \
-               DELETE FROM {ready} r USING picked p WHERE r.id = p.id \
+               DELETE FROM {ready} r WHERE r.id = ANY (ARRAY(SELECT id FROM picked)) \
                RETURNING r.job_id, r.priority \
              ), claims AS ( \
                INSERT INTO {claimed} (job_id, process_id, created_at) \
