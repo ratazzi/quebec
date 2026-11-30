@@ -1047,6 +1047,68 @@ pub mod jobs {
 
 pub mod ready_executions {
     use super::*;
+
+    /// PostgreSQL only: claim up to `limit` ready executions in one
+    /// autocommitted statement — lock them (`FOR UPDATE SKIP LOCKED`), delete
+    /// them from ready and insert their claims — and return the claims in
+    /// `(priority, job_id)` order.
+    ///
+    /// The same rows, locks and order as the transactional claim's
+    /// `find_many_for_update` + `insert_all_returning` + `delete_by_ids` for
+    /// one poll over all queues (`queue_name = None`) or one queue, without
+    /// the BEGIN/COMMIT and per-step round trips. Paused queues keep their
+    /// own path: when any pause applies, this claims nothing, so the caller
+    /// falls back to the per-queue polls rather than filtering here.
+    pub async fn claim_postgres<C>(
+        db: &C,
+        table_config: &TableConfig,
+        queue_name: Option<&str>,
+        process_id: Option<i64>,
+        limit: u64,
+    ) -> Result<Vec<crate::entities::quebec_claimed_executions::Model>, DbErr>
+    where
+        C: ConnectionTrait,
+    {
+        let ready = &table_config.ready_executions;
+        let claimed = &table_config.claimed_executions;
+        let pauses = &table_config.pauses;
+        let now = chrono::Utc::now().naive_utc();
+        let mut values: Vec<Value> = vec![
+            i64::try_from(limit).unwrap_or(i64::MAX).into(),
+            process_id.into(),
+            now.into(),
+        ];
+        let filter = match queue_name {
+            Some(queue) => {
+                values.push(queue.into());
+                format!(
+                    "queue_name = $4 AND NOT EXISTS (SELECT 1 FROM {pauses} WHERE queue_name = $4)"
+                )
+            }
+            None => format!("NOT EXISTS (SELECT 1 FROM {pauses})"),
+        };
+        let sql = format!(
+            "WITH picked AS ( \
+               SELECT id, job_id, priority FROM {ready} WHERE {filter} \
+               ORDER BY priority ASC, job_id ASC LIMIT $1 FOR UPDATE SKIP LOCKED \
+             ), taken AS ( \
+               DELETE FROM {ready} r USING picked p WHERE r.id = p.id \
+               RETURNING r.job_id, r.priority \
+             ), claims AS ( \
+               INSERT INTO {claimed} (job_id, process_id, created_at) \
+               SELECT job_id, $2, $3 FROM taken \
+               RETURNING id, job_id, process_id, created_at \
+             ) \
+             SELECT c.id, c.job_id, c.process_id, c.created_at \
+             FROM claims c JOIN taken t ON t.job_id = c.job_id \
+             ORDER BY t.priority ASC, c.job_id ASC"
+        );
+        crate::entities::quebec_claimed_executions::Model::find_by_statement(
+            Statement::from_sql_and_values(DbBackend::Postgres, sql, values),
+        )
+        .all(db)
+        .await
+    }
     use crate::entities::quebec_ready_executions;
 
     /// Insert a ready execution record

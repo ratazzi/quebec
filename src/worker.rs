@@ -3422,6 +3422,40 @@ impl Worker {
         }
     }
 
+    /// Whether a claim can run as one statement (see
+    /// [`query_builder::ready_executions::claim_postgres`]), and over which
+    /// queue: `Some(None)` for every queue, `Some(Some(name))` for one.
+    ///
+    /// Only on PostgreSQL with SKIP LOCKED, without experimental queue
+    /// concurrency or rate limits (they gate each candidate row), and for
+    /// the two poll shapes that take every row they find: all queues, or a
+    /// single queue named without a wildcard. Anything else — a queue list,
+    /// a prefix pattern — polls queue by queue in its transaction.
+    fn single_statement_claim(
+        ctx: &AppContext,
+        selector: Option<&crate::config::QueueSelector>,
+    ) -> Option<Option<String>> {
+        let rate_limited = ctx
+            .rate_limited_classes
+            .read()
+            .map(|r| !r.is_empty())
+            .unwrap_or(true);
+        if !ctx.dsn.is_postgres()
+            || !ctx.use_skip_locked
+            || !ctx.experimental_queue_concurrency.is_empty()
+            || rate_limited
+        {
+            return None;
+        }
+        let patterns =
+            selector.map_or_else(|| vec![(false, "*".to_string())], |q| q.ordered_patterns());
+        match patterns.as_slice() {
+            [(false, pattern)] if pattern == "*" => Some(None),
+            [(false, queue)] => Some(Some(queue.clone())),
+            _ => None,
+        }
+    }
+
     pub async fn claim_jobs(
         &self,
         batch_size: u64,
@@ -3435,8 +3469,29 @@ impl Worker {
         // EXPERIMENTAL: shared `ctx` for per-record queue-level acquire below.
         let ctx = self.ctx.clone();
 
-        let jobs = db
-            .transaction::<_, Vec<quebec_claimed_executions::Model>, DbErr>(|txn| {
+        // The common poll — every queue, or one named queue, with no queue
+        // or rate limits — claims in one statement on PostgreSQL instead of a
+        // transaction of five. It claims nothing while a pause applies or
+        // nothing is ready, and the transactional path below then runs as
+        // before, so paused queues keep their per-queue polls.
+        let fast_claimed = match Self::single_statement_claim(&self.ctx, queue_selector.as_ref()) {
+            Some(queue) => {
+                query_builder::ready_executions::claim_postgres(
+                    db.as_ref(),
+                    &table_config,
+                    queue.as_deref(),
+                    process_id,
+                    batch_size,
+                )
+                .await?
+            }
+            None => Vec::new(),
+        };
+
+        let jobs = if !fast_claimed.is_empty() {
+            Ok(fast_claimed)
+        } else {
+            db.transaction::<_, Vec<quebec_claimed_executions::Model>, DbErr>(|txn| {
                 let table_config = table_config.clone();
                 let ctx = ctx.clone();
                 Box::pin(async move {
@@ -3811,7 +3866,8 @@ impl Worker {
                     Ok(claimed_jobs)
                 })
             })
-            .await;
+            .await
+        };
         self.finish_deferred_batches(&db).await;
         self.finish_deferred_unblocks(&db).await;
         let jobs = jobs?;
