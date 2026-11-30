@@ -1608,7 +1608,7 @@ class TestOomScoreAdj:
         sup, qc = make_supervisor(
             DisabledCgroup("test"), plan={ROLE_DISPATCHER: 1}
         )
-        qc.reset_after_fork = lambda: os._exit(0)  # stop before the role loop
+        qc.reset_after_fork = lambda *_: os._exit(0)  # stop before the role loop
         sup._fork_child(ROLE_DISPATCHER, 0)
 
         (child_pid,) = sup._children
@@ -1899,7 +1899,7 @@ def test_a_forked_child_forgets_the_supervisor(monkeypatch):
     sup, qc = make_supervisor(DisabledCgroup("t"), plan={ROLE_WORKER: 1}, limits={})
     monkeypatch.setattr("quebec.supervisor._active_supervisor", sup)
 
-    def probe():
+    def probe(*_role_and_slot):
         os.write(write_fd, b"none" if current_supervisor() is None else b"stale")
         os.close(write_fd)
         os._exit(0)
