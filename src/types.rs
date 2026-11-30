@@ -549,6 +549,42 @@ fn is_job_builder_internal_kwarg(key: &str) -> bool {
     JOB_BUILDER_INTERNAL_KWARGS.contains(&key)
 }
 
+/// A job class's queue declaration: a fixed name, or a callable that picks
+/// the queue from each job's arguments.
+enum ClassQueue {
+    Static(String),
+    Callable(Py<PyAny>),
+}
+
+/// The class-level attributes enqueue reads from a job class. Resolving them
+/// costs several `getattr`s, and each fallback (`queue` before `queue_as`,
+/// `priority` before `queue_with_priority`) raises and catches an
+/// `AttributeError`, so bulk enqueue resolves them once per class.
+struct ClassAttrs {
+    class_name: String,
+    queue: ClassQueue,
+    priority: i32,
+}
+
+impl ClassAttrs {
+    fn resolve(py: Python<'_>, job_class: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let class_name = job_class.cast::<PyType>()?.qualname()?.to_string();
+        let queue = match crate::utils::lookup_class_queue(job_class, py)? {
+            Some((attr, _)) if attr.is_callable() => ClassQueue::Callable(attr.unbind()),
+            Some((attr, attr_name)) => ClassQueue::Static(crate::utils::extract_queue_name_attr(
+                job_class, &attr, attr_name,
+            )?),
+            None => ClassQueue::Static("default".to_string()),
+        };
+        let priority = crate::utils::extract_class_priority(job_class, py)?;
+        Ok(Self {
+            class_name,
+            queue,
+            priority,
+        })
+    }
+}
+
 /// Resolve `wait` / `wait_until` options from a Python dict into an optional
 /// `NaiveDateTime`.  Returns `None` when neither key is present.
 fn resolve_scheduled_at(
@@ -742,11 +778,34 @@ impl PyQuebec {
         options: &Bound<'_, PyDict>,
         resolve_concurrency: bool,
     ) -> PyResult<PreparedJob> {
-        // Extract class attributes (same as perform_later)
-        let class_name = job_class.cast::<PyType>()?.qualname()?.to_string();
+        let attrs = ClassAttrs::resolve(py, job_class)?;
+        self.prepare_with_class(
+            py,
+            &attrs,
+            args_bound,
+            kwargs_bound,
+            options,
+            resolve_concurrency,
+        )
+    }
 
-        let queue_name = match crate::utils::lookup_class_queue(&job_class, py)? {
-            Some((attr, _)) if attr.is_callable() => {
+    /// `prepare_descriptor` with the class attributes already resolved, so
+    /// bulk enqueue looks them up once per class instead of once per job.
+    fn prepare_with_class(
+        &self,
+        py: Python<'_>,
+        attrs: &ClassAttrs,
+        args_bound: &Bound<'_, PyTuple>,
+        kwargs_bound: &Bound<'_, PyDict>,
+        options: &Bound<'_, PyDict>,
+        resolve_concurrency: bool,
+    ) -> PyResult<PreparedJob> {
+        let class_name = attrs.class_name.clone();
+        let priority = attrs.priority;
+
+        let queue_name = match &attrs.queue {
+            ClassQueue::Callable(attr) => {
+                let attr = attr.bind(py);
                 // Filter out internal _-prefixed kwargs for consistency with perform_later
                 let filtered = PyDict::new(py);
                 for (key, value) in kwargs_bound.iter() {
@@ -769,13 +828,8 @@ impl PyQuebec {
                     name
                 }
             }
-            Some((attr, attr_name)) => {
-                crate::utils::extract_queue_name_attr(&job_class, &attr, attr_name)?
-            }
-            None => "default".to_string(),
+            ClassQueue::Static(name) => name.clone(),
         };
-
-        let priority = crate::utils::extract_class_priority(&job_class, py)?;
 
         // Apply option overrides
         let queue_name = options
@@ -3002,15 +3056,25 @@ impl PyQuebec {
         let context_batch_id = current_batch_id(py)?;
 
         // Phase 1 (GIL held): extract everything from Python JobDescriptor objects
+        // A bulk call usually carries thousands of jobs of a few classes, so
+        // class attributes are resolved once per class. The descriptor list
+        // keeps each class alive, so its address is a stable key.
+        let mut classes: HashMap<usize, ClassAttrs> = HashMap::new();
         let mut prepared: Vec<PreparedJob> = Vec::with_capacity(descriptors.len());
         for item in descriptors.iter() {
             let job_class = item.getattr("job_class")?;
             let py_args = item.getattr("args")?;
             let py_kwargs = item.getattr("kwargs")?;
             let py_options = item.getattr("options")?;
-            let mut job = self.prepare_descriptor(
+            let attrs = match classes.entry(job_class.as_ptr() as usize) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(ClassAttrs::resolve(py, &job_class)?)
+                }
+            };
+            let mut job = self.prepare_with_class(
                 py,
-                &job_class,
+                attrs,
                 py_args.cast::<PyTuple>()?,
                 py_kwargs.cast::<PyDict>()?,
                 py_options.cast::<PyDict>()?,
