@@ -21,7 +21,6 @@ use std::time::Instant;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::Mutex;
 
-use colored::*;
 use tracing::Instrument;
 
 use pyo3::exceptions::PyTypeError;
@@ -1801,9 +1800,9 @@ impl Execution {
                     process_rss_end_kb,
                     process_rss_peak_delta_kb,
                     process_rss_single_job,
-                    "Job `{}' executed in: {}",
+                    "Job `{}' executed in: {:?}",
                     self.runnable.class_name,
-                    format!("{elapsed:?}").bright_purple(),
+                    elapsed,
                 );
             } else {
                 error!(
@@ -2473,8 +2472,8 @@ impl Execution {
             }
         };
         warn!(
-            "Attempt {} scheduled due to `{}' on {:?}",
-            format!("#{}", exception_count + 1).bright_purple(),
+            "Attempt #{} scheduled due to `{}' on {:?}",
+            exception_count + 1,
             exception_key,
             scheduled_at
         );

@@ -145,7 +145,6 @@ fn init_logging() {
 
     let result = match format.as_str() {
         "json" => {
-            colored::control::set_override(false);
             let subscriber = tracing_subscriber::registry()
                 .with(
                     tracing_subscriber::fmt::layer()
@@ -159,7 +158,6 @@ fn init_logging() {
             tracing::subscriber::set_global_default(subscriber)
         }
         "logfmt" => {
-            colored::control::set_override(false);
             let subscriber = tracing_subscriber::registry()
                 .with(tracing_logfmt::layer().with_filter(SilencePollingFilter))
                 .with(env_filter);
