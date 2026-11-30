@@ -1765,6 +1765,40 @@ pub mod claimed_executions {
     use super::*;
     use crate::entities::quebec_claimed_executions;
 
+    /// PostgreSQL only: finish a successful job in one autocommitted
+    /// statement, deleting its claim and setting `finished_at` together.
+    ///
+    /// Equivalent to Solid Queue's `transaction { job.finished!; destroy! }`
+    /// on the claim, without BEGIN/COMMIT round trips. The claim's delete is
+    /// the ownership gate: if the row is already gone, the job's row is left
+    /// alone and this returns `false`, like a delete of 0 rows rolling back
+    /// the transactional path.
+    pub async fn finish_job_postgres<C>(
+        db: &C,
+        table_config: &TableConfig,
+        claimed_id: i64,
+    ) -> Result<bool, DbErr>
+    where
+        C: ConnectionTrait,
+    {
+        let now = chrono::Utc::now().naive_utc();
+        let sql = format!(
+            "WITH claim AS (DELETE FROM {claimed} WHERE id = $1 RETURNING job_id) \
+             UPDATE {jobs} SET finished_at = $2, updated_at = $2 \
+             WHERE id = (SELECT job_id FROM claim) RETURNING id",
+            claimed = table_config.claimed_executions,
+            jobs = table_config.jobs,
+        );
+        let row = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                sql,
+                vec![claimed_id.into(), now.into()],
+            ))
+            .await?;
+        Ok(row.is_some())
+    }
+
     /// Insert a claimed execution record
     pub async fn insert<C>(
         db: &C,
