@@ -115,3 +115,58 @@ def test_worker_claims_at_most_its_thread_count(db_url, test_prefix, tmp_path) -
             os.kill(child, signal.SIGKILL)
             os.waitpid(child, 0)
         qc.close()
+
+
+class QuickJob(quebec.BaseClass):
+    def perform(self, marker_dir: str, i: int) -> None:
+        open(os.path.join(marker_dir, f"ran-{i}"), "w").close()
+
+
+def test_a_discarded_manual_claim_does_not_hold_a_thread(
+    db_url, test_prefix, tmp_path
+) -> None:
+    """`drain_one` before the worker starts claims a row with no process. The
+    worker's startup sweep fails that orphan; its in-memory claim must go with
+    it, or a one-thread worker counts itself full and never claims again."""
+    qc = quebec.Quebec(
+        db_url,
+        table_name_prefix=test_prefix,
+        worker_threads=1,
+        worker_polling_interval=0.05,
+    )
+    assert qc.create_tables()
+    qc.register_job(QuickJob)
+    for i in range(3):
+        QuickJob.perform_later(qc, str(tmp_path), i)
+
+    child = os.fork()
+    if child == 0:
+        try:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            qc.reset_after_fork()
+            discarded = qc.drain_one()
+            del discarded
+            qc.run(spawn=["worker"], create_tables=False)
+            os._exit(0)
+        except BaseException:  # noqa: BLE001 - must not unwind into pytest
+            os._exit(1)
+
+    try:
+        wait_until(
+            lambda: sum(1 for p in tmp_path.iterdir() if p.name.startswith("ran-")) == 2,
+            timeout=20,
+            interval=0.05,
+            message="the worker never claimed past the discarded manual claim",
+        )
+    finally:
+        os.kill(child, signal.SIGTERM)
+        deadline = time.monotonic() + SHUTDOWN_GRACE
+        while time.monotonic() < deadline:
+            waited, _status = os.waitpid(child, os.WNOHANG)
+            if waited == child:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(child, signal.SIGKILL)
+            os.waitpid(child, 0)
+        qc.close()

@@ -4047,6 +4047,12 @@ impl Worker {
 
             match result {
                 Ok((true, released)) => {
+                    // A claim taken through this instance before the worker
+                    // registered (e.g. a discarded `drain_one`) left a
+                    // `Dispatched` entry with no process behind it. The row is
+                    // gone now, so drop the entry too, or it holds one of this
+                    // worker's threads forever in `ledger_active_count`.
+                    self.ctx.ledger_remove(execution_id);
                     crate::core::finish_released_batches(&self.ctx, db.as_ref(), released).await;
                     reclaimed += 1;
                     debug!(
