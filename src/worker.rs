@@ -4724,9 +4724,17 @@ impl Worker {
     }
 
     /// Give `job`'s concurrency slot back, then release the next blocked job,
-    /// each in a transaction of its own, after the job's outcome has
-    /// committed (Solid Queue's `unblock_next_blocked_job`: `Semaphore.signal`,
-    /// then `BlockedExecution.release_one`, run outside `finalize`).
+    /// after the job's outcome has committed (Solid Queue's
+    /// `unblock_next_blocked_job`: `Semaphore.signal`, then
+    /// `BlockedExecution.release_one`, run outside `finalize`).
+    ///
+    /// The slot goes back in an autocommitted statement, as Solid Queue's
+    /// `update_all`, not an explicit transaction: the semaphore row is the
+    /// hottest row under concurrency limits, and BEGIN/UPDATE/COMMIT kept it
+    /// locked across two more client round trips while other jobs of the key
+    /// queued on it. The increment is atomic on its own; when it changes no
+    /// row, the follow-up that only refreshes `expires_at` is idempotent.
+    /// The next blocked job is released in a transaction of its own.
     ///
     /// Releasing the blocked job while still holding the semaphore row would
     /// lock the two rows in the reverse of `qc.unblock` and the dispatcher
@@ -4745,16 +4753,7 @@ impl Worker {
         let Some(key) = job.concurrency_key.as_deref().filter(|k| !k.is_empty()) else {
             return;
         };
-        let txn_ctx = ctx.clone();
-        let txn_job = job.clone();
-        let released = db
-            .transaction::<_, bool, DbErr>(|txn| {
-                Box::pin(
-                    async move { Self::release_concurrency_slot(&txn_ctx, txn, &txn_job).await },
-                )
-            })
-            .await;
-        match released {
+        match Self::release_concurrency_slot(ctx, db, job).await {
             Ok(true) => Self::release_next_blocked_job(ctx, db, key).await,
             Ok(false) => {}
             Err(e) => warn!(
