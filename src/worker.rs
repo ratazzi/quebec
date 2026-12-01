@@ -1,6 +1,7 @@
 use crate::context::*;
 use crate::entities::*;
 use crate::error::{QuebecError, Result};
+use crate::log_highlight::hl;
 use crate::process::{ProcessInfo, ProcessTrait};
 use crate::query_builder;
 use crate::semaphore::release_semaphore;
@@ -1800,9 +1801,9 @@ impl Execution {
                     process_rss_end_kb,
                     process_rss_peak_delta_kb,
                     process_rss_single_job,
-                    "Job `{}' executed in: {:?}",
+                    "Job `{}' executed in: {}",
                     self.runnable.class_name,
-                    elapsed,
+                    hl(format_args!("{elapsed:?}")),
                 );
             } else {
                 error!(
@@ -2472,8 +2473,8 @@ impl Execution {
             }
         };
         warn!(
-            "Attempt #{} scheduled due to `{}' on {:?}",
-            exception_count + 1,
+            "Attempt {} scheduled due to `{}' on {:?}",
+            hl(format_args!("#{}", exception_count + 1)),
             exception_key,
             scheduled_at
         );
