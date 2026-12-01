@@ -1,6 +1,4 @@
 {% extends "base.html" %}
-{% import "_pagination.html" as pagination %}
-{% import "_batches.html" as badges %}
 
 {% block title %}Batches - Control Plane{% endblock %}
 
@@ -50,7 +48,7 @@
           </div>
           <div class="text-xs text-gray-500">id {{ batch.id }}</div>
         </div>
-        {{ badges::status_badge(status=batch.status) }}
+        {{ <badges.status_badge status={batch.status}/> }}
       </div>
       <dl class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
         <dt class="text-gray-500">Progress</dt>
@@ -91,7 +89,7 @@
             </div>
             <div class="text-sm text-gray-500">id: {{ batch.id }}</div>
           </td>
-          <td class="px-3 py-3 sm:px-6 sm:py-4 whitespace-nowrap">{{ badges::status_badge(status=batch.status) }}</td>
+          <td class="px-3 py-3 sm:px-6 sm:py-4 whitespace-nowrap">{{ <badges.status_badge status={batch.status}/> }}</td>
           <td class="px-3 py-3 sm:px-6 sm:py-4 whitespace-nowrap">
             <div class="flex items-center gap-3">
               <div class="w-32 h-2 rounded-full bg-gray-200 overflow-hidden">
@@ -118,7 +116,7 @@
 </div>
 
 <!-- Pagination -->
-{{ pagination::bar(base_path=base_path, path="batches", page=current_page_num, total_pages=total_pages, filter_args=filter_args) }}
+{{ <pagination.bar base_path={base_path} path="batches" page={current_page_num} total_pages={total_pages} filter_args={filter_args}/> }}
 {% endif %}
 </turbo-frame>
 {% endblock %}

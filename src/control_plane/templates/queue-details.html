@@ -1,5 +1,4 @@
 {% extends "base.html" %}
-{% import "_pagination.html" as pagination %}
 
 {% block title %}Queue Details: {{ queue_name }} - Control Plane{% endblock %}
 
@@ -112,7 +111,7 @@
   </div>
 
   <!-- Pagination -->
-  {{ pagination::bar(base_path=base_path, path="queues/" ~ queue_name, page=current_page, total_pages=total_pages) }}
+  {{ <pagination.bar base_path={base_path} path={"queues/" ~ queue_name} page={current_page} total_pages={total_pages}/> }}
 </div>
 </turbo-frame>
 {% endblock %}

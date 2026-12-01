@@ -1,5 +1,4 @@
 {% extends "base.html" %}
-{% import "_pagination.html" as pagination %}
 
 {% block title %}Queues - Control Plane{% endblock %}
 
@@ -125,7 +124,7 @@
 </div>
 
 <!-- Pagination -->
-{{ pagination::bar(base_path=base_path, path="queues", page=current_page_num, total_pages=total_pages) }}
+{{ <pagination.bar base_path={base_path} path="queues" page={current_page_num} total_pages={total_pages}/> }}
 
 <script>
 async function toggleQueueStatus(button) {

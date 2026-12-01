@@ -460,20 +460,7 @@ impl ControlPlane {
         {
             debug!("Debug mode detected, reloading templates before rendering");
 
-            // Initialize new Tera instance
-            let mut new_tera = tera::Tera::default();
-
-            // Use embedded template system to reload all templates
-            for template_name in templates::list_templates() {
-                if let Some(content) = templates::get_template_content(&template_name) {
-                    if let Err(e) = new_tera.add_raw_template(&template_name, &content) {
-                        error!("Failed to add template {}: {}", template_name, e);
-                    }
-                }
-            }
-
-            // Set automatic HTML escaping
-            new_tera.autoescape_on(vec!["html"]);
+            let new_tera = templates::build_tera();
 
             // Update Tera instance
             if let Ok(mut tera) = self.tera.write() {

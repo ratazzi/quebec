@@ -166,7 +166,7 @@ impl ControlPlane {
         Ok(Html(html).into_response())
     }
 
-    #[instrument(skip(state), fields(path = "/blocked-jobs/:id/unblock"))]
+    #[instrument(skip(state), fields(path = "/blocked-jobs/{id}/unblock"))]
     pub async fn unblock_job(
         State(state): State<Arc<ControlPlane>>,
         headers: HeaderMap,
@@ -215,7 +215,7 @@ impl ControlPlane {
         }
     }
 
-    #[instrument(skip(state), fields(path = "/blocked-jobs/:id/cancel"))]
+    #[instrument(skip(state), fields(path = "/blocked-jobs/{id}/cancel"))]
     pub async fn cancel_blocked_job(
         State(state): State<Arc<ControlPlane>>,
         headers: HeaderMap,
