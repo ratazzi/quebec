@@ -37,7 +37,7 @@ pub struct DatabaseUrl {
 impl DatabaseUrl {
     pub fn parse(input: &str) -> Result<Self> {
         let normalized = normalize(input);
-        let parsed = Url::parse(&normalized)?;
+        let parsed = Url::parse(&parse_form(&normalized))?;
         let kind = match parsed.scheme() {
             s if s.starts_with("postgres") => DatabaseKind::Postgres,
             s if s.starts_with("mysql") => DatabaseKind::Mysql,
@@ -176,6 +176,21 @@ pub fn ssl_param_aliases(canonical: &str) -> &'static [&'static str] {
         "sslcert" => &["sslcert", "ssl-cert"],
         "sslkey" => &["sslkey", "ssl-key"],
         _ => &[],
+    }
+}
+
+/// What `Url::parse` is given; `raw` keeps the string as written.
+///
+/// A Windows path in a sqlite DSN (`sqlite://D:\logs\q.db`) reads as host
+/// `D` and port `\logs\q.db`: since url 2.5.9 a backslash ends the port only
+/// in special schemes such as http, so the "port" is invalid and parsing
+/// fails. Nothing reads host or path off a sqlite URL (sqlx takes the raw
+/// string), so forward slashes are parsed instead.
+fn parse_form(normalized: &str) -> std::borrow::Cow<'_, str> {
+    if normalized.starts_with("sqlite:") && normalized.contains('\\') {
+        normalized.replace('\\', "/").into()
+    } else {
+        normalized.into()
     }
 }
 
