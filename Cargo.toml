@@ -42,7 +42,6 @@ sea-orm = { version = "2.0.4", features = [
   "debug-print",
   "mock",
 ] }
-sqlx-postgres = "0.9.0"
 thiserror = "2.0.21"
 # "full" minus "parking_lot": with that feature the multi_thread parker blocks
 # idle workers on a parking_lot Condvar, which registers their ThreadData in a
@@ -64,7 +63,6 @@ tokio = { version = "1.40.0", features = [
   "time",
 ] }
 tokio-postgres = "0.7.12"
-clap = { version = "4.5.4", features = ["derive", "env"] }
 url = "2.5.2"
 percent-encoding = "2.3"
 rand = "0.10.4"
@@ -73,19 +71,12 @@ rand = "0.10.4"
 tracing = { version = "0.1.40", optional = false }
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "json"] }
 tracing-logfmt = "0.3"
-tracing-log = "0.2.0"
-signal-hook = "0.4.6"
 serde_json = "1.0.132"
 # serde_json_path_macros_internal = "0.1.1"
 # serde_json_path_macros = "0.1.4"
 # serde_json_path = "0.6.7"
 croner = "5.0.1"
 english-to-cron = { version = "0.1.2" }
-tokio-cron-scheduler = { version = "0.15.1", features = [
-  "english-to-cron",
-  "log",
-  "tracing-subscriber",
-] }
 serde_yaml = "0.9.34"
 serde = { version = "1.0.214", features = ["derive"] }
 nanoid = "0.5"
@@ -93,7 +84,6 @@ uuid = { version = "1", features = ["v4"] }
 hostname = "0.4.0"
 sysinfo = { version = "0.40.5", default-features = false, features = ["system"] }
 async-trait = "0.1.83"
-humantime = "2.1.0"
 tokio-util = "0.7.12"
 # pyo3-asyncio = "0.20.0"
 axum = "0.8"
