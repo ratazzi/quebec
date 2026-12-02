@@ -1851,6 +1851,15 @@ impl PyQuebec {
         self.ctx.worker_threads
     }
 
+    /// Seconds a stopping process gives its in-flight jobs: the
+    /// `shutdown_timeout` constructor argument, else `QUEBEC_SHUTDOWN_TIMEOUT`,
+    /// else 5. (queue.yml doesn't carry it.) The supervisor waits as long for
+    /// its children.
+    #[getter]
+    fn shutdown_timeout(&self) -> f64 {
+        self.ctx.shutdown_timeout.as_secs_f64()
+    }
+
     /// Whether the process should now exit because a quiet signal was received
     /// with `quiet_then_exit` enabled and this worker has fully drained: no jobs
     /// in flight (being performed) and none claimed-but-not-yet-running. The

@@ -927,7 +927,12 @@ def _quebec_run(
 
         if create_tables:
             self.create_tables()
-        sup = Supervisor(self, plan, control_plane=control_plane)
+        sup = Supervisor(
+            self,
+            plan,
+            control_plane=control_plane,
+            shutdown_timeout=self.shutdown_timeout,
+        )
         sup.start()
         return
 
