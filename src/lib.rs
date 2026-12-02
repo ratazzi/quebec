@@ -17,6 +17,7 @@ mod dispatcher;
 pub mod entities;
 mod error;
 mod job_metrics;
+mod log_highlight;
 mod memory;
 mod notify;
 mod process;
@@ -145,7 +146,6 @@ fn init_logging() {
 
     let result = match format.as_str() {
         "json" => {
-            colored::control::set_override(false);
             let subscriber = tracing_subscriber::registry()
                 .with(
                     tracing_subscriber::fmt::layer()
@@ -159,16 +159,19 @@ fn init_logging() {
             tracing::subscriber::set_global_default(subscriber)
         }
         "logfmt" => {
-            colored::control::set_override(false);
             let subscriber = tracing_subscriber::registry()
                 .with(tracing_logfmt::layer().with_filter(SilencePollingFilter))
                 .with(env_filter);
             tracing::subscriber::set_global_default(subscriber)
         }
         _ => {
+            if use_ansi {
+                log_highlight::enable();
+            }
             let subscriber = tracing_subscriber::registry()
                 .with(
                     tracing_subscriber::fmt::layer()
+                        .fmt_fields(log_highlight::ConsoleFields)
                         .with_line_number(true)
                         .with_ansi(use_ansi)
                         .with_filter(SilencePollingFilter),
