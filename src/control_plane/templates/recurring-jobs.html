@@ -1,5 +1,4 @@
 {% extends "base.html" %}
-{% import "_recurring.html" as recurring %}
 
 {% block title %}Recurring Jobs - Control Plane{% endblock %}
 
@@ -16,7 +15,7 @@
         <div class="min-w-0">
           <div class="font-medium text-gray-900 truncate">
             {{ task.key }}
-            <span id="recurring-{{ task.id }}-state-m">{{ recurring::badge(paused_at=task.paused_at) }}</span>
+            <span id="recurring-{{ task.id }}-state-m">{{ <recurring.badge paused_at={task.paused_at}/> }}</span>
           </div>
           <div class="text-xs text-gray-500">{{ task.class_name }}</div>
           {% if task.description %}
@@ -24,7 +23,7 @@
           {% endif %}
         </div>
         <div id="recurring-{{ task.id }}-actions-m" class="flex shrink-0 gap-1">
-          {{ recurring::actions(base_path=base_path, id=task.id, paused_at=task.paused_at, pausable=recurring_pause, compact=true) }}
+          {{ <recurring.actions base_path={base_path} id={task.id} paused_at={task.paused_at} pausable={recurring_pause} compact={true}/> }}
         </div>
       </div>
       <dl class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs">
@@ -76,7 +75,7 @@
           <td class="px-3 py-3 sm:px-6 sm:py-4 whitespace-nowrap">
             <div class="text-sm font-medium text-gray-900">
               {{ task.key }}
-              <span id="recurring-{{ task.id }}-state">{{ recurring::badge(paused_at=task.paused_at) }}</span>
+              <span id="recurring-{{ task.id }}-state">{{ <recurring.badge paused_at={task.paused_at}/> }}</span>
             </div>
             <div class="text-sm text-gray-500">{{ task.class_name }}</div>
             {% if task.description %}
@@ -102,7 +101,7 @@
           </td>
           <td class="px-3 py-3 sm:px-6 sm:py-4 whitespace-nowrap text-right text-sm font-medium">
             <div id="recurring-{{ task.id }}-actions" class="inline-flex gap-2">
-              {{ recurring::actions(base_path=base_path, id=task.id, paused_at=task.paused_at, pausable=recurring_pause) }}
+              {{ <recurring.actions base_path={base_path} id={task.id} paused_at={task.paused_at} pausable={recurring_pause}/> }}
             </div>
           </td>
         </tr>

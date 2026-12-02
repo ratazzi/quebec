@@ -1,26 +1,25 @@
 {# Shared shadcn-style pagination bar.
 
-   Usage:
-     {% import "_pagination.html" as pagination %}
-     {{ pagination::bar(base_path=base_path, path="failed-jobs", page=current_page_num, total_pages=total_pages, filter_args=filter_args) }}
+   Usage (components are global to the Tera instance, no import needed):
+     {{ <pagination.bar base_path={base_path} path="failed-jobs" page={current_page_num} total_pages={total_pages} filter_args={filter_args}/> }}
 
    `total_pages=0` (the default) means the total is unknown (unbounded set):
    pass `has_next` from a peek-one-extra-row query instead, and a trailing
    ellipsis stands in for the unknown tail. #}
 
-{% macro num(base_path, path, p, page, filter_args="") %}
+{% component pagination.num(base_path, path, p, page, filter_args="") %}
   {%- if p == page -%}
   <span class="inline-flex h-8 min-w-8 items-center justify-center rounded-lg border border-gray-200 px-2 text-sm font-medium text-gray-900">{{ p }}</span>
   {%- else -%}
   <a href="{{ base_path }}/{{ path }}?page={{ p }}{% if filter_args %}&{{ filter_args }}{% endif %}" data-turbo-action="advance" class="inline-flex h-8 min-w-8 items-center justify-center rounded-lg px-2 text-sm text-gray-700 hover:bg-gray-100">{{ p }}</a>
   {%- endif -%}
-{% endmacro num %}
+{% endcomponent pagination.num %}
 
-{% macro gap() %}
+{% component pagination.gap() %}
   <span class="inline-flex h-8 w-8 items-center justify-center text-sm text-gray-500">…</span>
-{% endmacro gap %}
+{% endcomponent pagination.gap %}
 
-{% macro bar(base_path, path, page, total_pages=0, has_next=false, filter_args="") %}
+{% component pagination.bar(base_path, path, page, total_pages=0, has_next=false, filter_args="") %}
   {% set win_lo = page - 1 %}
   {% if win_lo < 2 %}{% set win_lo = 2 %}{% endif %}
   {% set win_hi = page %}
@@ -51,15 +50,15 @@
       {% endif %}
 
       <nav class="flex items-center gap-1 px-1 tabular-nums">
-        {{ self::num(base_path=base_path, path=path, p=1, page=page, filter_args=filter_args) }}
-        {% if win_lo > 2 %}{{ self::gap() }}{% endif %}
+        {{ <pagination.num base_path={base_path} path={path} p={1} page={page} filter_args={filter_args}/> }}
+        {% if win_lo > 2 %}{{ <pagination.gap/> }}{% endif %}
         {% if win_hi >= win_lo %}
           {% for p in range(start=win_lo, end=win_hi + 1) %}
-            {{ self::num(base_path=base_path, path=path, p=p, page=page, filter_args=filter_args) }}
+            {{ <pagination.num base_path={base_path} path={path} p={p} page={page} filter_args={filter_args}/> }}
           {% endfor %}
         {% endif %}
-        {% if tail_gap %}{{ self::gap() }}{% endif %}
-        {% if total_pages > 1 %}{{ self::num(base_path=base_path, path=path, p=total_pages, page=page, filter_args=filter_args) }}{% endif %}
+        {% if tail_gap %}{{ <pagination.gap/> }}{% endif %}
+        {% if total_pages > 1 %}{{ <pagination.num base_path={base_path} path={path} p={total_pages} page={page} filter_args={filter_args}/> }}{% endif %}
       </nav>
 
       {% if next_ok %}
@@ -75,4 +74,4 @@
       {% endif %}
     </div>
   </div>
-{% endmacro bar %}
+{% endcomponent pagination.bar %}

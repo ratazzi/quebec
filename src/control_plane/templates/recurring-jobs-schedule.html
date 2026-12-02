@@ -1,4 +1,3 @@
-{% import "_recurring.html" as recurring %}
 {% for time in times %}
 <turbo-stream action="update" target="recurring-{{ time.id }}-last-run">
   <template>
@@ -42,15 +41,15 @@
   </template>
 </turbo-stream>
 <turbo-stream action="update" target="recurring-{{ time.id }}-state">
-  <template>{{ recurring::badge(paused_at=time.paused_at) }}</template>
+  <template>{{ <recurring.badge paused_at={time.paused_at}/> }}</template>
 </turbo-stream>
 <turbo-stream action="update" target="recurring-{{ time.id }}-state-m">
-  <template>{{ recurring::badge(paused_at=time.paused_at) }}</template>
+  <template>{{ <recurring.badge paused_at={time.paused_at}/> }}</template>
 </turbo-stream>
 <turbo-stream action="update" target="recurring-{{ time.id }}-actions">
-  <template>{{ recurring::actions(base_path=base_path, id=time.id, paused_at=time.paused_at, pausable=recurring_pause) }}</template>
+  <template>{{ <recurring.actions base_path={base_path} id={time.id} paused_at={time.paused_at} pausable={recurring_pause}/> }}</template>
 </turbo-stream>
 <turbo-stream action="update" target="recurring-{{ time.id }}-actions-m">
-  <template>{{ recurring::actions(base_path=base_path, id=time.id, paused_at=time.paused_at, pausable=recurring_pause, compact=true) }}</template>
+  <template>{{ <recurring.actions base_path={base_path} id={time.id} paused_at={time.paused_at} pausable={recurring_pause} compact={true}/> }}</template>
 </turbo-stream>
 {% endfor %}
