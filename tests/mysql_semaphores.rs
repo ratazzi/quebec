@@ -14,6 +14,13 @@ fn id_row(id: i64) -> Vec<BTreeMap<&'static str, Value>> {
     vec![BTreeMap::from([("id", Value::from(id))])]
 }
 
+fn slot_row(id: i64, value: i32) -> Vec<BTreeMap<&'static str, Value>> {
+    vec![BTreeMap::from([
+        ("id", Value::from(id)),
+        ("value", Value::from(value)),
+    ])]
+}
+
 fn ttl() -> chrono::Duration {
     chrono::Duration::minutes(3)
 }
@@ -71,7 +78,7 @@ async fn mysql_semaphore_statements_quote_key() {
             assert!(statement.values.as_ref().unwrap().0.contains(&key.into()));
         }
     }
-    assert!(log[0].statements()[0].sql.starts_with("SELECT value"));
+    assert!(log[0].statements()[0].sql.starts_with("SELECT id, value"));
     assert!(log[1].statements()[0]
         .sql
         .contains("ON DUPLICATE KEY UPDATE"));
@@ -106,10 +113,7 @@ async fn full_semaphore_is_rejected_under_row_lock_without_writing() {
     // A full key is read again with a row lock, which the caller then holds
     // until its blocked execution commits (Solid Queue #456).
     let db = MockDatabase::new(DbBackend::MySql)
-        .append_query_results([
-            vec![BTreeMap::from([("value", Value::from(0_i32))])],
-            vec![BTreeMap::from([("value", Value::from(0_i32))])],
-        ])
+        .append_query_results([slot_row(3, 0), slot_row(3, 0)])
         .into_connection();
     assert!(
         acquire_semaphore(&db, &TableConfig::default(), "busy".into(), 2, ttl())
@@ -119,9 +123,9 @@ async fn full_semaphore_is_rejected_under_row_lock_without_writing() {
     );
     let log = db.into_transaction_log();
     assert_eq!(log.len(), 2);
-    assert!(log[0].statements()[0].sql.starts_with("SELECT value"));
+    assert!(log[0].statements()[0].sql.starts_with("SELECT id, value"));
     assert!(!log[0].statements()[0].sql.contains("FOR UPDATE"));
-    assert!(log[1].statements()[0].sql.starts_with("SELECT value"));
+    assert!(log[1].statements()[0].sql.starts_with("SELECT id, value"));
     assert!(log[1].statements()[0].sql.ends_with("FOR UPDATE"));
 }
 
@@ -131,10 +135,7 @@ async fn last_slot_lost_after_read_is_decided_under_row_lock() {
     // UPDATE, which then matched nothing. The key is read again with a row
     // lock, which the caller holds until its blocked execution commits.
     let db = MockDatabase::new(DbBackend::MySql)
-        .append_query_results([
-            vec![BTreeMap::from([("value", Value::from(1_i32))])],
-            vec![BTreeMap::from([("value", Value::from(0_i32))])],
-        ])
+        .append_query_results([slot_row(3, 1), slot_row(3, 0)])
         .append_exec_results([executed(0)])
         .into_connection();
     assert!(
@@ -152,12 +153,9 @@ async fn last_slot_lost_after_read_is_decided_under_row_lock() {
 #[tokio::test]
 async fn slot_freed_while_waiting_on_full_semaphore_is_taken() {
     // The locking read waited for a release to commit and now sees its slot.
+    // It named the row, so taking the slot needs no further read.
     let db = MockDatabase::new(DbBackend::MySql)
-        .append_query_results([
-            vec![BTreeMap::from([("value", Value::from(0_i32))])],
-            vec![BTreeMap::from([("value", Value::from(1_i32))])],
-            id_row(4),
-        ])
+        .append_query_results([slot_row(4, 0), slot_row(4, 1)])
         .append_exec_results([executed(1)])
         .into_connection();
     assert_eq!(
@@ -167,17 +165,17 @@ async fn slot_freed_while_waiting_on_full_semaphore_is_taken() {
         Some(4)
     );
     let log = db.into_transaction_log();
-    assert_eq!(log.len(), 4);
+    assert_eq!(log.len(), 3);
     assert!(log[2].statements()[0].sql.starts_with("UPDATE"));
+    assert!(log[2].statements()[0].sql.contains("WHERE id ="));
 }
 
 #[tokio::test]
 async fn open_semaphore_decrements_without_upsert() {
+    // Like Solid Queue's `Semaphore::Proxy#wait`: a read, then the
+    // decrement of the row it named, whose id is the slot's semaphore.
     let db = MockDatabase::new(DbBackend::MySql)
-        .append_query_results([
-            vec![BTreeMap::from([("value", Value::from(1_i32))])],
-            id_row(9),
-        ])
+        .append_query_results([slot_row(9, 1)])
         .append_exec_results([executed(1)])
         .into_connection();
     assert_eq!(
@@ -187,10 +185,10 @@ async fn open_semaphore_decrements_without_upsert() {
         Some(9)
     );
     let log = db.into_transaction_log();
-    assert_eq!(log.len(), 3);
+    assert_eq!(log.len(), 2);
     let update = &log[1].statements()[0].sql;
     assert!(update.starts_with("UPDATE"), "{update}");
-    assert!(update.contains("value > 0"), "{update}");
+    assert!(update.contains("WHERE id = ? AND value > 0"), "{update}");
     assert!(!update.contains("ON DUPLICATE KEY"), "{update}");
 }
 
