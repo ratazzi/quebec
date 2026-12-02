@@ -72,7 +72,9 @@ class Continuable:
 
     Class attributes (like Rails):
         - max_resumptions: Maximum times a job can be resumed (default None = unlimited)
-        - resume_errors_after_advancing: Whether to resume on errors if progress made (default True)
+        - resume_errors_after_advancing: Whether an error raised after this execution
+          completed a step or moved a cursor resumes the job from its checkpoint,
+          5 seconds later, instead of going to retry_on / discard_on (default True)
 
     IMPORTANT: `set()` and `advance()` automatically call `checkpoint()` after
     updating the cursor - matching Rails' Solid Queue behavior. This means you

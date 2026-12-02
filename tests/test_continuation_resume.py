@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime
 from typing import ClassVar
 
 import pytest
@@ -43,6 +44,11 @@ def _fetch(qc_with_sqlalchemy, sql: str) -> list:
         return observe_sqlite(read)
     with qc_with_sqlalchemy["engine"].connect() as observer:
         return observer.execute(text(sql)).fetchall()
+
+
+# Rails' `resume_options` default: a job that fails after advancing resumes
+# this many seconds later.
+RESUME_WAIT = 5
 
 
 def _count(qc_with_sqlalchemy, table: str) -> int:
@@ -167,13 +173,15 @@ def test_retry_after_progress_keeps_steps_and_counts_the_attempt(
 
 def _run_until_failed(qc_with_sqlalchemy, runs: int) -> None:
     """Perform the enqueued job, then each retry the dispatcher makes ready,
-    `runs` times in all, and check the job ended up failed."""
+    `runs` times in all, and check the job ended up failed. A resume after an
+    error waits RESUME_WAIT, so allow for it."""
     qc = qc_with_sqlalchemy["qc"]
     qc.drain_one().perform()
     qc.spawn_dispatcher()
     for _ in range(runs - 1):
         wait_until(
-            lambda: _count(qc_with_sqlalchemy, "ready_executions") == 1, timeout=5
+            lambda: _count(qc_with_sqlalchemy, "ready_executions") == 1,
+            timeout=RESUME_WAIT + 5,
         )
         qc.drain_one().perform()
 
@@ -226,6 +234,101 @@ def test_retry_after_resumptions_keeps_the_resumption_count(
     # counted as an execution), then retried by retry_on with the resumption
     # count and cursor kept, then failed once its attempts ran out.
     assert ResumesThenRetriesJob.runs == [(0, 0, 0), (0, 1, 1), (1, 1, 2)]
+
+
+class FailsWithoutAdvancingJob(quebec.BaseClass, quebec.Continuable):
+    """Completes `first`, then fails in `second` on every run without moving
+    a cursor. Only the run that completed `first` advanced, so only that one
+    resumes; the rest go to `retry_on`."""
+
+    retry_on = [quebec.RetryStrategy((ValueError,), wait=0, attempts=2)]
+    runs: list = []
+
+    def perform(self) -> None:
+        with self.step("first") as step:
+            if not step.skip:
+                type(self).runs.append("first")
+        with self.step("second"):
+            type(self).runs.append((self.executions, self.resumptions))
+            raise ValueError("second step keeps failing")
+
+
+def test_error_resumes_only_after_this_execution_advanced(
+    qc_with_sqlalchemy,
+) -> None:
+    qc = qc_with_sqlalchemy["qc"]
+    FailsWithoutAdvancingJob.runs = []
+    qc.register_job(FailsWithoutAdvancingJob)
+    FailsWithoutAdvancingJob.perform_later(qc)
+
+    # Resumed once (the first run completed `first`), then retry_on's two
+    # attempts, then failed: progress from an earlier run does not resume
+    # the job again.
+    _run_until_failed(qc_with_sqlalchemy, runs=3)
+    assert FailsWithoutAdvancingJob.runs == ["first", (0, 0), (0, 1), (1, 1)]
+
+
+def test_error_after_advancing_resumes_after_the_wait(qc_with_sqlalchemy) -> None:
+    qc = qc_with_sqlalchemy["qc"]
+    FailsWithoutAdvancingJob.runs = []
+    qc.register_job(FailsWithoutAdvancingJob)
+    FailsWithoutAdvancingJob.perform_later(qc)
+
+    qc.drain_one().perform()
+
+    (wait,) = _fetch(
+        qc_with_sqlalchemy,
+        "SELECT s.scheduled_at, j.created_at FROM {p}_scheduled_executions s "
+        "JOIN {p}_jobs j ON j.id = s.job_id",
+    )
+    scheduled_at, created_at = (_as_datetime(value) for value in wait)
+    assert (
+        RESUME_WAIT - 1
+        <= (scheduled_at - created_at).total_seconds()
+        <= RESUME_WAIT + 1
+    )
+    assert _count(qc_with_sqlalchemy, "ready_executions") == 0
+
+
+def _as_datetime(value):
+    if isinstance(value, str):
+        return datetime.fromisoformat(value)
+    return value
+
+
+class InvalidResumeLimitJob(quebec.BaseClass, quebec.Continuable):
+    """Advances, then fails, with a resume limit that isn't an int."""
+
+    max_resumptions = "3"
+    runs = 0
+
+    def perform(self) -> None:
+        with self.step("process", start=0) as step:
+            type(self).runs += 1
+            step.advance()
+            raise ValueError("keeps failing")
+
+
+class BoolResumeLimitJob(InvalidResumeLimitJob):
+    """`True` is an int in Python, but not a resume limit of 1."""
+
+    max_resumptions = True
+
+
+@pytest.mark.parametrize(
+    "job_class", [InvalidResumeLimitJob, BoolResumeLimitJob], ids=["str", "bool"]
+)
+def test_invalid_max_resumptions_does_not_resume(qc_with_sqlalchemy, job_class) -> None:
+    qc = qc_with_sqlalchemy["qc"]
+    job_class.runs = 0
+    qc.register_job(job_class)
+    job_class.perform_later(qc)
+
+    qc.drain_one().perform()
+
+    assert job_class.runs == 1
+    assert _count(qc_with_sqlalchemy, "failed_executions") == 1
+    assert _count(qc_with_sqlalchemy, "scheduled_executions") == 0
 
 
 class _WriteStepRetried(quebec.BaseClass, quebec.Continuable):

@@ -169,10 +169,16 @@ pub struct Runnable {
     pub exclusive: bool,
 }
 
+/// How long a continuable job that failed after advancing waits before it
+/// resumes: Rails' `resume_options` default, `{ wait: 5.seconds }`.
+const RESUME_AFTER_ERROR_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 #[derive(Debug, Clone)]
 pub(crate) struct ContinuationInfo {
     pub(crate) state: crate::continuation::ContinuationState,
     pub(crate) resumptions: i32,
+    /// Whether this execution completed a step or moved a cursor.
+    pub(crate) advanced: bool,
 }
 
 impl ContinuationInfo {
@@ -888,15 +894,16 @@ impl Runnable {
     /// Copy the continuation state the job instance reached into
     /// `continuation_info`, when it changed during this run.
     fn capture_continuation_state(&mut self, instance: &Bound<'_, PyAny>) {
-        let captured = instance
+        let continuable = instance
             .getattr("_continuation")
             .ok()
-            .and_then(|attr| attr.extract::<crate::continuation::Continuable>().ok())
-            .and_then(|continuable| continuable.get_state().ok())
-            .filter(|(_, _, dirty)| *dirty);
-        if let (Some((state, resumptions, _)), Some(info)) =
-            (captured, self.continuation_info.as_mut())
-        {
+            .and_then(|attr| attr.extract::<crate::continuation::Continuable>().ok());
+        let (Some(continuable), Some(info)) = (continuable, self.continuation_info.as_mut()) else {
+            return;
+        };
+        info.advanced = continuable.advanced();
+        let captured = continuable.get_state().ok().filter(|(_, _, dirty)| *dirty);
+        if let Some((state, resumptions, _)) = captured {
             info.state = state;
             info.resumptions = resumptions;
             debug!(
@@ -923,6 +930,7 @@ impl Runnable {
         self.continuation_info = Some(ContinuationInfo {
             state: cont_state.clone(),
             resumptions,
+            advanced: false,
         });
 
         // Parse task parameters from original args (without continuation metadata)
@@ -1054,12 +1062,17 @@ impl Runnable {
         // Check for JobInterrupted first (continuation checkpoint)
         let job_interrupted =
             <crate::continuation::JobInterrupted as pyo3::PyTypeInfo>::type_object(py);
+        // Unlike Rails, whose `resume_job` applies `max_resumptions` and
+        // `resume_options` to interruptions too, an interrupted job (shutdown,
+        // isolated step) is re-enqueued at once and without a limit: it is
+        // interrupted only on shutdown or after an isolated step, so it can't
+        // loop on its own.
         if error.is_instance(py, &job_interrupted) {
             info!(
                 "Job `{}' interrupted for continuation, will be re-enqueued",
                 self.class_name
             );
-            return self.handle_job_interrupted(py, job);
+            return self.handle_job_interrupted(py, job, std::time::Duration::ZERO);
         }
 
         if let Some(tb) = error.traceback(py) {
@@ -1072,49 +1085,62 @@ impl Runnable {
             error!("Job execution error: {}", error);
         }
 
-        // Check if continuation has made progress (like Rails' resume_errors_after_advancing)
-        // If the job has advanced, treat it like an interruption - resume from checkpoint
-        // Read class attributes for configuration (like Rails' class attributes)
+        // Like Rails' Continuable: an error raised after this execution
+        // completed a step or moved a cursor resumes the job from its
+        // checkpoint instead of going through retry_on / discard_on.
         let bound = self.handler.bind(py);
 
-        // Get max_resumptions from class attribute (default None = use 25)
-        let max_resumptions: i32 = bound
-            .getattr("max_resumptions")
-            .ok()
-            .and_then(|attr| {
-                if attr.is_none() {
-                    None
-                } else {
-                    attr.extract::<i32>().ok()
-                }
-            })
-            .unwrap_or(25); // Default to 25 like Rails
+        // None (the default) means no limit, as in Rails. Anything else that
+        // isn't an int allows no resumption rather than unlimited ones.
+        let max_resumptions: Option<i32> = match bound.getattr("max_resumptions") {
+            Ok(attr) if attr.is_none() => None,
+            // bool is an int subclass in Python; True isn't a limit of 1.
+            Ok(attr) => Some(
+                (!attr.is_instance_of::<PyBool>())
+                    .then(|| attr.extract::<i32>().ok())
+                    .flatten()
+                    .unwrap_or_else(|| {
+                        error!(
+                    "Job `{}': max_resumptions must be an int or None, got {}; not resuming",
+                    self.class_name,
+                    attr.repr()
+                        .map_or_else(|_| "?".to_string(), |r| r.to_string())
+                );
+                        0
+                    }),
+            ),
+            Err(_) => None,
+        };
 
-        // Get resume_errors_after_advancing from class attribute (default True)
         let resume_errors_after_advancing: bool = bound
             .getattr("resume_errors_after_advancing")
             .ok()
             .and_then(|attr| attr.extract::<bool>().ok())
             .unwrap_or(true);
 
-        let (has_continuation_progress, current_resumptions) = self
+        let (advanced, current_resumptions) = self
             .continuation_info
             .as_ref()
-            .map_or((false, 0), |info| (info.has_progress(), info.resumptions));
+            .map_or((false, 0), |info| (info.advanced, info.resumptions));
 
-        if resume_errors_after_advancing && has_continuation_progress {
-            if current_resumptions >= max_resumptions {
-                error!(
-                    "Job `{}' exceeded max resumptions ({}), will not retry",
-                    self.class_name, max_resumptions
-                );
-                // Fall through to normal error handling
-            } else {
-                info!(
-                    "Job `{}' failed but has continuation progress (resumptions: {}), will resume from checkpoint",
-                    self.class_name, current_resumptions
-                );
-                return self.handle_job_interrupted(py, job);
+        if resume_errors_after_advancing && advanced {
+            match max_resumptions {
+                Some(max) if current_resumptions >= max => {
+                    error!(
+                        "Job `{}' exceeded max resumptions ({}), will not resume",
+                        self.class_name, max
+                    );
+                    // Fall through to normal error handling
+                }
+                _ => {
+                    info!(
+                        "Job `{}' failed after advancing (resumptions: {}), will resume from checkpoint in {}s",
+                        self.class_name,
+                        current_resumptions,
+                        RESUME_AFTER_ERROR_WAIT.as_secs()
+                    );
+                    return self.handle_job_interrupted(py, job, RESUME_AFTER_ERROR_WAIT);
+                }
             }
         }
 
@@ -1157,11 +1183,12 @@ impl Runnable {
         }
     }
 
-    /// Handle JobInterrupted - re-enqueue with continuation state
+    /// Re-enqueue the job with its continuation state, `wait` from now.
     fn handle_job_interrupted(
         &mut self,
         _py: Python,
         job: &quebec_jobs::Model,
+        wait: std::time::Duration,
     ) -> Result<quebec_jobs::Model> {
         // State was already captured in execute_python_task before the instance went out of scope
         let Some(cont_info) = self.continuation_info.take() else {
@@ -1174,8 +1201,8 @@ impl Runnable {
             cont_info.state.completed, cont_info.state.current
         );
 
-        // Re-enqueue immediately (scheduled_at = now). Interruption does not
-        // count as an execution: only the continuation state and the
+        // Re-enqueue `wait` from now. Interruption does not count as an
+        // execution: only the continuation state and the
         // resumption count change, and only once a step has made progress.
         let current = job.arguments.clone().unwrap_or_default();
         let arguments = if cont_info.has_progress() {
@@ -1187,8 +1214,9 @@ impl Runnable {
         } else {
             current
         };
+        let wait = chrono::Duration::from_std(wait).unwrap_or_default();
         self.retry_info = Some(RetryInfo {
-            scheduled_at: chrono::Utc::now().naive_utc(),
+            scheduled_at: chrono::Utc::now().naive_utc() + wait,
             arguments,
         });
 
