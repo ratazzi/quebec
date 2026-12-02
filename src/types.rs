@@ -506,6 +506,10 @@ pub struct PyQuebec {
     /// not, a supervised child sizes its pool for its role (see
     /// [`PyQuebec::child_pool_size`]).
     explicit_db_max_connections: bool,
+    /// The thread running `graceful_shutdown()`, once one has called it.
+    /// The call ends the process, so another thread calling it again waits
+    /// for that, and the same thread calling it again (a stop handler) returns.
+    shutdown_owner: Arc<Mutex<Option<std::thread::ThreadId>>>,
 }
 
 /// Copy a handler list out of its lock, so the handlers run without it held:
@@ -1451,6 +1455,7 @@ impl PyQuebec {
             handles: Arc::new(Mutex::new(Vec::new())),
             control_plane_router: Arc::new(tokio::sync::Mutex::new(None)),
             explicit_db_max_connections,
+            shutdown_owner: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -2102,6 +2107,10 @@ impl PyQuebec {
         // Darwin/Linux) and any waker fired by a CancellationToken wake path
         // will try to notify that driver and panic with
         // `failed to wake I/O driver: Bad file descriptor`.
+
+        // A shutdown begun in the parent isn't this child's; its lock may
+        // also have been held by a thread that didn't survive the fork.
+        self.shutdown_owner = Arc::new(Mutex::new(None));
 
         // Drain inherited JoinHandles without awaiting. `JoinHandle::drop`
         // detaches without waking the runtime, so this is safe.
@@ -3651,6 +3660,13 @@ impl PyQuebec {
         Ok(())
     }
 
+    /// Whether shutdown has begun, including from inside Quebec: a process
+    /// whose registration was pruned stops, as in Solid Queue.
+    #[getter]
+    fn is_shutting_down(&self) -> bool {
+        self.ctx.graceful_shutdown.is_cancelled()
+    }
+
     #[getter]
     fn is_quiet(&self) -> bool {
         self.ctx.quiet.is_cancelled()
@@ -3744,6 +3760,31 @@ impl PyQuebec {
     }
 
     fn graceful_shutdown(&self, py: Python) -> PyResult<()> {
+        let me = std::thread::current().id();
+        let owner = {
+            let mut owner = self
+                .shutdown_owner
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let current = *owner;
+            owner.get_or_insert(me);
+            current
+        };
+        match owner {
+            None => {}
+            Some(owner) if owner == me => {
+                debug!("Graceful shutdown already under way in this thread");
+                return Ok(());
+            }
+            Some(_) => {
+                // The other call ends the process once it has drained; returning
+                // now would let this thread run ahead of it, so wait for that.
+                info!("Graceful shutdown already under way in another thread, waiting for it");
+                py.detach(|| loop {
+                    std::thread::park();
+                });
+            }
+        }
         info!("Graceful shutdown initiated");
 
         // Call stop handlers first

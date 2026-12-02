@@ -219,6 +219,20 @@ impl ProcessInfo {
 /// - `on_start()`: Register process in database
 /// - `heartbeat()`: Update process heartbeat
 /// - `on_stop()`: Deregister process from database
+/// Whether a heartbeat last persisted at `last` is past `threshold` at
+/// `now`: the pruners' own test (`last_heartbeat_at < now - threshold`),
+/// taken a little early, at the threshold itself, as Solid Queue's
+/// `presumed_dead?` does.
+fn heartbeat_expired(
+    last: chrono::NaiveDateTime,
+    threshold: std::time::Duration,
+    now: chrono::NaiveDateTime,
+) -> bool {
+    chrono::Duration::from_std(threshold)
+        .map(|threshold| last <= now - threshold)
+        .unwrap_or(false)
+}
+
 #[async_trait]
 pub trait ProcessTrait: Send + Sync {
     /// Get the application context
@@ -325,6 +339,9 @@ pub trait ProcessTrait: Send + Sync {
         build_runtime_metadata(false)
     }
 
+    /// Write the heartbeat. Like Solid Queue's `Registrable#heartbeat`, a
+    /// process stops, to be replaced, when its registration is gone or, if
+    /// the heartbeat keeps failing, once the pruners must consider it dead.
     async fn heartbeat(
         &self,
         db: &DatabaseConnection,
@@ -332,39 +349,63 @@ pub trait ProcessTrait: Send + Sync {
     ) -> Result<()> {
         let ctx = self.ctx();
         let metadata = self.runtime_metadata();
-        let rows = query_builder::processes::update_heartbeat_with_metadata(
+        // Taken before the write, so it is never later than what was stored.
+        let attempted_at = chrono::Utc::now().naive_utc();
+        let rows = match query_builder::processes::update_heartbeat_with_metadata(
             db,
             &ctx.table_config,
             process.id,
             metadata.as_deref(),
         )
-        .await?;
-        // Row gone means the supervisor pruned us (stale heartbeat) or another
-        // operator deregistered us. Mirrors Solid Queue's Registrable#heartbeat
-        // rescue of RecordNotFound: stop polling and exit gracefully so we do
-        // not hold claimed jobs with no process row backing them.
-        // Only enabled for supervisor-managed children (supervisor_pid != 0)
-        // so standalone single-process Quebec keeps its old behavior of just
-        // logging when the row disappears.
-        if rows == 0 {
-            let supervised = ctx
-                .supervisor_pid
-                .load(std::sync::atomic::Ordering::Relaxed)
-                != 0;
-            if supervised {
-                warn!(
-                    "Process row {} (pid={}) no longer exists; initiating graceful shutdown",
-                    process.id, process.pid
-                );
-                ctx.graceful_shutdown.cancel();
-            } else {
-                warn!(
-                    "Process row {} (pid={}) no longer exists; continuing (standalone mode)",
-                    process.id, process.pid
-                );
+        .await
+        {
+            Ok(rows) => rows,
+            Err(e) => {
+                // A dropped connection keeps us from even finding out whether
+                // the registration is still there. Once the last heartbeat that
+                // got through is past the alive threshold, pruners consider
+                // this process dead and may already have failed its claims.
+                if self.presumed_dead(process) {
+                    warn!(
+                        "Process {} (pid={}) could not write a heartbeat within the alive threshold; \
+                         stopping, as it is presumed dead",
+                        process.id, process.pid
+                    );
+                    ctx.graceful_shutdown.cancel();
+                }
+                return Err(e.into());
             }
+        };
+        if rows == 0 {
+            // Our registration is gone: pruned after a stale heartbeat, or
+            // deregistered by an operator. Stop rather than claim under a
+            // process that no longer exists, where the next orphan sweep would
+            // fail the jobs; a supervised child is then replaced by its
+            // supervisor, and a standalone process exits.
+            warn!(
+                "Process row {} (pid={}) no longer exists; initiating graceful shutdown",
+                process.id, process.pid
+            );
+            ctx.graceful_shutdown.cancel();
+        } else {
+            ctx.record_persisted_heartbeat(process.id, attempted_at);
         }
         Ok(())
+    }
+
+    /// Whether the pruners must consider this process dead: its last
+    /// heartbeat that reached the database is past `process_alive_threshold`,
+    /// as Solid Queue's `presumed_dead?` checks.
+    fn presumed_dead(&self, process: &quebec_processes::Model) -> bool {
+        let ctx = self.ctx();
+        let last = ctx
+            .persisted_heartbeat(process.id)
+            .unwrap_or(process.last_heartbeat_at);
+        heartbeat_expired(
+            last,
+            ctx.process_alive_threshold,
+            chrono::Utc::now().naive_utc(),
+        )
     }
 
     async fn on_stop(
@@ -379,6 +420,7 @@ pub trait ProcessTrait: Send + Sync {
         // Delete the process record
         let ctx = self.ctx();
         query_builder::processes::delete_by_id(db, &ctx.table_config, process.id).await?;
+        ctx.forget_persisted_heartbeat(process.id);
 
         info!(
             "Process stopped: name={} pid={} hostname={:?}",
@@ -386,5 +428,49 @@ pub trait ProcessTrait: Send + Sync {
         );
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod heartbeat_expiry_tests {
+    use super::heartbeat_expired;
+    use std::time::Duration;
+
+    fn at(secs: i64) -> chrono::NaiveDateTime {
+        chrono::DateTime::from_timestamp(secs, 0)
+            .unwrap()
+            .naive_utc()
+    }
+
+    #[test]
+    fn a_recent_heartbeat_is_alive() {
+        assert!(!heartbeat_expired(
+            at(1_000),
+            Duration::from_secs(300),
+            at(1_299)
+        ));
+    }
+
+    #[test]
+    fn a_heartbeat_at_the_threshold_is_presumed_dead() {
+        assert!(heartbeat_expired(
+            at(1_000),
+            Duration::from_secs(300),
+            at(1_300)
+        ));
+    }
+
+    #[test]
+    fn a_heartbeat_past_the_threshold_is_presumed_dead() {
+        assert!(heartbeat_expired(
+            at(1_000),
+            Duration::from_secs(300),
+            at(5_000)
+        ));
+    }
+
+    #[test]
+    fn an_unrepresentable_threshold_never_expires() {
+        assert!(!heartbeat_expired(at(1_000), Duration::MAX, at(5_000)));
     }
 }

@@ -737,6 +737,9 @@ pub struct AppContext {
     /// Kept as (process id, the `created_at` stamp the claim wrote); none was
     /// handed to a thread, so they go back to ready once the database answers.
     pub lost_claims: Mutex<Vec<(i64, chrono::NaiveDateTime)>>,
+    /// When each process row registered here last had a heartbeat written,
+    /// keyed by its id; see `ProcessTrait::heartbeat`.
+    pub persisted_heartbeats: Mutex<HashMap<i64, chrono::NaiveDateTime>>,
     /// The last claim stamp handed out, in microseconds since the epoch, so
     /// every claim this process makes writes a `created_at` of its own.
     pub last_claim_stamp_us: AtomicI64,
@@ -1022,6 +1025,31 @@ impl AppContext {
         chrono::DateTime::from_timestamp_micros(now.max(previous + 1))
             .map(|stamp| stamp.naive_utc())
             .unwrap_or_else(|| chrono::Utc::now().naive_utc())
+    }
+
+    /// Record that process `id`'s heartbeat at `at` reached the database.
+    pub fn record_persisted_heartbeat(&self, id: i64, at: chrono::NaiveDateTime) {
+        self.persisted_heartbeats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, at);
+    }
+
+    /// Forget process `id`'s heartbeats, once it deregistered.
+    pub fn forget_persisted_heartbeat(&self, id: i64) {
+        self.persisted_heartbeats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
+    }
+
+    /// The last heartbeat of process `id` known to have reached the database.
+    pub fn persisted_heartbeat(&self, id: i64) -> Option<chrono::NaiveDateTime> {
+        self.persisted_heartbeats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&id)
+            .copied()
     }
 
     /// Remember a claim whose result was lost, to put back to ready later.
@@ -1492,6 +1520,7 @@ impl AppContext {
             proc_slot: None,
             claim_ledger: Arc::new(std::sync::Mutex::new(HashMap::new())),
             lost_claims: Mutex::new(Vec::new()),
+            persisted_heartbeats: Mutex::new(HashMap::new()),
             last_claim_stamp_us: AtomicI64::new(0),
             worker_memory_recycle_requested: AtomicBool::new(false),
             worker_memory_recycle_started_at: Mutex::new(None),
@@ -1718,6 +1747,7 @@ impl AppContext {
             // parent (whose claims belong to a different process record).
             claim_ledger: Arc::new(std::sync::Mutex::new(HashMap::new())),
             lost_claims: Mutex::new(Vec::new()),
+            persisted_heartbeats: Mutex::new(HashMap::new()),
             last_claim_stamp_us: AtomicI64::new(0),
             worker_memory_recycle_requested: AtomicBool::new(false),
             worker_memory_recycle_started_at: Mutex::new(None),
