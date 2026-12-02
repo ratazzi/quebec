@@ -229,9 +229,13 @@ async fn finalize(
     // after a lock wait, READ COMMITTED re-checks the target row against the
     // latest data but keeps the original snapshot for subqueries. Re-check in
     // a new statement, which gets a fresh snapshot while this transaction's
-    // row lock keeps adders out (they increment before inserting). MySQL reads
-    // DML subqueries from the latest committed data, SQLite serializes writers.
-    if txn.get_database_backend() == DbBackend::Postgres
+    // row lock keeps adders out (they increment before inserting). InnoDB
+    // reads the subquery after the lock wait in practice, at READ COMMITTED
+    // and REPEATABLE READ alike, but doesn't document it, so MySQL re-checks
+    // too; a plain SELECT at READ COMMITTED sees the latest commits, and at
+    // REPEATABLE READ this transaction has read nothing before it, so its
+    // snapshot starts here. SQLite serializes writers.
+    if txn.get_database_backend() != DbBackend::Sqlite
         && batch_executions::exists_for_batch(txn, table_config, batch_id).await?
     {
         return Err(DbErr::Custom(FINISH_RECHECK_MARKER.to_string()));

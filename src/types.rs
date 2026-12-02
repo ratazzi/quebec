@@ -1151,6 +1151,12 @@ impl PyQuebec {
             extract_kwarg_or_env(kwargs, "db_idle_timeout", "QUEBEC_DB_IDLE_TIMEOUT", 600);
         let max_lifetime: u64 =
             extract_kwarg_or_env(kwargs, "db_max_lifetime", "QUEBEC_DB_MAX_LIFETIME", 1800);
+        let mysql_read_committed: bool = extract_kwarg_or_env(
+            kwargs,
+            "mysql_read_committed",
+            "QUEBEC_MYSQL_READ_COMMITTED",
+            true,
+        );
         if is_sqlite && (min_conns > 1 || max_conns > 1) {
             warn!(
                 "SQLite with min_connections={} max_connections={}: \
@@ -1181,6 +1187,9 @@ impl PyQuebec {
             .max_lifetime(Duration::from_secs(max_lifetime))
             .sqlx_logging(true)
             .sqlx_logging_level(tracing::log::LevelFilter::Trace);
+        if dsn.is_mysql() && mysql_read_committed {
+            crate::mysql_session::use_read_committed(&mut opt);
+        }
 
         // Pre-create a connection for all database types
         // This connection will be wrapped in Arc and used when needed

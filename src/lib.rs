@@ -19,6 +19,7 @@ mod error;
 mod job_metrics;
 mod log_highlight;
 mod memory;
+mod mysql_session;
 mod notify;
 mod process;
 #[cfg(target_os = "macos")]
