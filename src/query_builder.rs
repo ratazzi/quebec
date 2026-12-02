@@ -888,12 +888,54 @@ pub mod jobs {
             .collect()
     }
 
-    /// Argument bytes one MySQL bulk job INSERT carries at most, well under
-    /// the default 64 MiB `max_allowed_packet`.
-    const MYSQL_INSERT_ARGUMENT_BYTES: usize = 16 * 1024 * 1024;
+    /// Bytes one MySQL bulk job INSERT carries at most, however large the
+    /// server's `max_allowed_packet`: past this, a bigger statement no longer
+    /// saves a noticeable share of round trips.
+    const MYSQL_INSERT_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+    /// Budget used when `@@max_allowed_packet` can't be read: the smallest
+    /// default a supported server ships with (4 MiB, MySQL 5.7 / MariaDB < 10.2).
+    const MYSQL_PACKET_FALLBACK: usize = 4 * 1024 * 1024;
+
+    /// What a row adds to the INSERT besides its strings: the integer and
+    /// timestamp values, their type and null markers, and the placeholders.
+    const BULK_ROW_OVERHEAD: usize = 128;
+
+    /// Bytes `row` adds to a bulk INSERT, roughly but not under.
+    fn row_bytes(row: &BulkJobRow) -> usize {
+        BULK_ROW_OVERHEAD
+            + row.queue_name.len()
+            + row.class_name.len()
+            + row.arguments.as_ref().map_or(0, String::len)
+            + row.active_job_id.len()
+            + row.concurrency_key.as_ref().map_or(0, String::len)
+    }
+
+    /// The byte budget for one MySQL bulk INSERT: half the server's
+    /// `max_allowed_packet`, leaving room for the statement around the
+    /// values, and at most `MYSQL_INSERT_MAX_BYTES`.
+    async fn mysql_insert_budget<C>(db: &C) -> usize
+    where
+        C: ConnectionTrait,
+    {
+        let stmt = Statement::from_string(DbBackend::MySql, "SELECT @@max_allowed_packet");
+        let packet = match db.query_one_raw(stmt).await {
+            // A system variable reads back as BIGINT UNSIGNED.
+            Ok(Some(row)) => row
+                .try_get_by_index::<u64>(0)
+                .ok()
+                .and_then(|bytes| usize::try_from(bytes).ok()),
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!("Could not read max_allowed_packet, assuming 4 MiB: {}", e);
+                None
+            }
+        };
+        (packet.unwrap_or(MYSQL_PACKET_FALLBACK) / 2).min(MYSQL_INSERT_MAX_BYTES)
+    }
 
     /// Consecutive runs of `rows`, each at most `max_rows` long and, past its
-    /// first row, at most `max_bytes` of arguments.
+    /// first row, at most `max_bytes` (as `row_bytes` counts them).
     fn chunks_within(
         rows: &[BulkJobRow],
         max_rows: usize,
@@ -909,7 +951,7 @@ pub mod jobs {
                 .iter()
                 .take(max_rows)
                 .position(|row| {
-                    bytes = bytes.saturating_add(row.arguments.as_ref().map_or(0, String::len));
+                    bytes = bytes.saturating_add(row_bytes(row));
                     bytes > max_bytes
                 })
                 .map_or(rest.len().min(max_rows), |over| over.max(1));
@@ -949,10 +991,10 @@ pub mod jobs {
 
         let mut all_models: Vec<quebec_jobs::Model> = Vec::with_capacity(rows.len());
 
-        // MySQL also caps a statement's size (`max_allowed_packet`, 64 MiB by
-        // default), so its chunks stop at a byte budget for the arguments too.
+        // MySQL also caps a statement's size (`max_allowed_packet`), so its
+        // chunks stop at a byte budget too.
         let byte_budget = match Dialect::from(backend) {
-            Dialect::MySql => MYSQL_INSERT_ARGUMENT_BYTES,
+            Dialect::MySql => mysql_insert_budget(db).await,
             Dialect::Postgres | Dialect::Sqlite => usize::MAX,
         };
 
@@ -1189,7 +1231,8 @@ pub mod jobs {
         #[test]
         fn chunks_stop_before_the_row_that_crosses_the_byte_budget() {
             let rows: Vec<_> = (0..5).map(|_| row_with_arguments(40)).collect();
-            assert_eq!(chunk_lengths(&rows, 100, 100), [2, 2, 1]);
+            let budget = 2 * row_bytes(&rows[0]) + 1;
+            assert_eq!(chunk_lengths(&rows, 100, budget), [2, 2, 1]);
         }
 
         #[test]
@@ -1199,7 +1242,21 @@ pub mod jobs {
                 row_with_arguments(500),
                 row_with_arguments(10),
             ];
-            assert_eq!(chunk_lengths(&rows, 100, 100), [1, 1, 1]);
+            let budget = row_bytes(&rows[0]) + 100;
+            assert_eq!(chunk_lengths(&rows, 100, budget), [1, 1, 1]);
+        }
+
+        #[test]
+        fn the_byte_budget_counts_every_string_column() {
+            let mut row = row_with_arguments(0);
+            let bare = row_bytes(&row);
+            row.queue_name = "q".repeat(100);
+            row.class_name = "c".repeat(100);
+            row.active_job_id = "a".repeat(100);
+            row.concurrency_key = Some("k".repeat(100));
+            row.arguments = Some("x".repeat(100));
+            let stored = "default".len() + "Job".len() + "aj".len();
+            assert_eq!(row_bytes(&row), bare - stored + 500);
         }
 
         #[test]
