@@ -888,9 +888,82 @@ pub mod jobs {
             .collect()
     }
 
+    /// Bytes one MySQL bulk job INSERT carries at most, however large the
+    /// server's `max_allowed_packet`: past this, a bigger statement no longer
+    /// saves a noticeable share of round trips.
+    const MYSQL_INSERT_MAX_BYTES: usize = 16 * 1024 * 1024;
+
+    /// Budget used when `@@max_allowed_packet` can't be read: the smallest
+    /// default a supported server ships with (4 MiB, MySQL 5.7 / MariaDB < 10.2).
+    const MYSQL_PACKET_FALLBACK: usize = 4 * 1024 * 1024;
+
+    /// What a row adds to the INSERT besides its strings: the integer and
+    /// timestamp values, their type and null markers, and the placeholders.
+    const BULK_ROW_OVERHEAD: usize = 128;
+
+    /// Bytes `row` adds to a bulk INSERT, roughly but not under.
+    fn row_bytes(row: &BulkJobRow) -> usize {
+        BULK_ROW_OVERHEAD
+            + row.queue_name.len()
+            + row.class_name.len()
+            + row.arguments.as_ref().map_or(0, String::len)
+            + row.active_job_id.len()
+            + row.concurrency_key.as_ref().map_or(0, String::len)
+    }
+
+    /// The byte budget for one MySQL bulk INSERT: half the server's
+    /// `max_allowed_packet`, leaving room for the statement around the
+    /// values, and at most `MYSQL_INSERT_MAX_BYTES`.
+    async fn mysql_insert_budget<C>(db: &C) -> usize
+    where
+        C: ConnectionTrait,
+    {
+        let stmt = Statement::from_string(DbBackend::MySql, "SELECT @@max_allowed_packet");
+        let packet = match db.query_one_raw(stmt).await {
+            // A system variable reads back as BIGINT UNSIGNED.
+            Ok(Some(row)) => row
+                .try_get_by_index::<u64>(0)
+                .ok()
+                .and_then(|bytes| usize::try_from(bytes).ok()),
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!("Could not read max_allowed_packet, assuming 4 MiB: {}", e);
+                None
+            }
+        };
+        (packet.unwrap_or(MYSQL_PACKET_FALLBACK) / 2).min(MYSQL_INSERT_MAX_BYTES)
+    }
+
+    /// Consecutive runs of `rows`, each at most `max_rows` long and, past its
+    /// first row, at most `max_bytes` (as `row_bytes` counts them).
+    fn chunks_within(
+        rows: &[BulkJobRow],
+        max_rows: usize,
+        max_bytes: usize,
+    ) -> impl Iterator<Item = &[BulkJobRow]> {
+        let mut rest = rows;
+        std::iter::from_fn(move || {
+            if rest.is_empty() {
+                return None;
+            }
+            let mut bytes = 0usize;
+            let len = rest
+                .iter()
+                .take(max_rows)
+                .position(|row| {
+                    bytes = bytes.saturating_add(row_bytes(row));
+                    bytes > max_bytes
+                })
+                .map_or(rest.len().min(max_rows), |over| over.max(1));
+            let (chunk, tail) = rest.split_at(len);
+            rest = tail;
+            Some(chunk)
+        })
+    }
+
     /// Bulk insert jobs and return inserted models.
     /// PostgreSQL/SQLite: uses RETURNING id, active_job_id; other columns come from `rows`.
-    /// MySQL: INSERT then SELECT by active_job_id batch.
+    /// MySQL: one multi-row INSERT, then one SELECT of the new ids.
     /// SQLite: auto-chunks at 111 rows (9 cols * 111 = 999).
     pub async fn insert_all_returning<C>(
         db: &C,
@@ -918,7 +991,14 @@ pub mod jobs {
 
         let mut all_models: Vec<quebec_jobs::Model> = Vec::with_capacity(rows.len());
 
-        for chunk in rows.chunks(chunk_size) {
+        // MySQL also caps a statement's size (`max_allowed_packet`), so its
+        // chunks stop at a byte budget too.
+        let byte_budget = match Dialect::from(backend) {
+            Dialect::MySql => mysql_insert_budget(db).await,
+            Dialect::Postgres | Dialect::Sqlite => usize::MAX,
+        };
+
+        for chunk in chunks_within(rows, chunk_size, byte_budget) {
             let table = Alias::new(&table_config.jobs);
             let mut columns = vec![
                 col("queue_name"),
@@ -957,7 +1037,7 @@ pub mod jobs {
                 query.values_panic(values);
             }
 
-            match Dialect::from(backend) {
+            let returned = match Dialect::from(backend) {
                 Dialect::Postgres | Dialect::Sqlite => {
                     // The database generates only `id`; every other column is
                     // a value sent in this statement. Returning `id,
@@ -966,63 +1046,66 @@ pub mod jobs {
                     query.returning(Returning::new().columns([col("id"), col("active_job_id")]));
                     let (sql, values) = build_insert_sql(backend, &query);
                     let stmt = Statement::from_sql_and_values(backend, &sql, values);
-                    let returned = db
-                        .query_all_raw(stmt)
-                        .await?
-                        .iter()
-                        .map(|r| {
-                            Ok((
-                                r.try_get::<i64>("", "id")?,
-                                r.try_get::<Option<String>>("", "active_job_id")?,
-                            ))
-                        })
-                        .collect::<Result<Vec<_>, DbErr>>()?;
-                    let ids = ids_in_input_order(chunk, &returned)?;
-                    // PostgreSQL stores timestamps at microsecond precision
-                    // (sqlx truncates on encode); mirror that so the models
-                    // equal what a `RETURNING *` would have read back.
-                    let stored = |t: chrono::NaiveDateTime| match Dialect::from(backend) {
-                        Dialect::Postgres => t.trunc_subsecs(6),
-                        _ => t,
-                    };
-                    all_models.extend(chunk.iter().zip(ids).map(|(row, id)| quebec_jobs::Model {
-                        id,
-                        queue_name: row.queue_name.clone(),
-                        class_name: row.class_name.clone(),
-                        arguments: row.arguments.clone(),
-                        priority: row.priority,
-                        active_job_id: Some(row.active_job_id.clone()),
-                        scheduled_at: row.scheduled_at.map(stored),
-                        finished_at: None,
-                        concurrency_key: row.concurrency_key.clone(),
-                        created_at: stored(now),
-                        updated_at: stored(now),
-                        batch_id: row.batch_id,
-                    }));
+                    db.query_all_raw(stmt).await?
                 }
                 Dialect::MySql => {
-                    // MySQL doesn't support RETURNING.  SQLAlchemy's approach is
-                    // to refuse bulk INSERT+RETURNING entirely on MySQL (raises
-                    // InvalidRequestError).  We fall back to per-row insert_returning
-                    // which does INSERT then SELECT by last_insert_id().
-                    for row in chunk {
-                        let model = insert_returning(
-                            db,
-                            table_config,
-                            &row.queue_name,
-                            &row.class_name,
-                            row.arguments.as_deref(),
-                            row.priority,
-                            Some(&row.active_job_id),
-                            row.scheduled_at,
-                            row.concurrency_key.as_deref(),
-                            row.batch_id,
+                    // No RETURNING on MySQL. As Solid Queue's `insert_all`
+                    // then `where(active_job_id:)`: one multi-row INSERT, then
+                    // one SELECT for the ids. LAST_INSERT_ID() is the id of the
+                    // statement's first row and every row it inserted has an id
+                    // at or above it, so the lookup walks the primary key from
+                    // there: only the newest rows, with no index on
+                    // active_job_id needed.
+                    let (sql, values) = build_insert_sql(backend, &query);
+                    let first_id = db
+                        .execute_raw(Statement::from_sql_and_values(backend, &sql, values))
+                        .await?
+                        .last_insert_id();
+                    let mut select = Query::select();
+                    select
+                        .columns([col("id"), col("active_job_id")])
+                        .from(Alias::new(&table_config.jobs))
+                        .and_where(Expr::col(col("id")).gte(first_id))
+                        .and_where(
+                            Expr::col(col("active_job_id"))
+                                .is_in(chunk.iter().map(|r| r.active_job_id.as_str())),
                         )
-                        .await?;
-                        all_models.push(model);
-                    }
+                        .order_by(col("id"), Order::Asc);
+                    let (sql, values) = build_select_sql(backend, &select);
+                    db.query_all_raw(Statement::from_sql_and_values(backend, &sql, values))
+                        .await?
                 }
             }
+            .iter()
+            .map(|r| {
+                Ok((
+                    r.try_get::<i64>("", "id")?,
+                    r.try_get::<Option<String>>("", "active_job_id")?,
+                ))
+            })
+            .collect::<Result<Vec<_>, DbErr>>()?;
+            let ids = ids_in_input_order(chunk, &returned)?;
+            // PostgreSQL and MySQL `datetime(6)` store timestamps at
+            // microsecond precision (sqlx truncates on encode); mirror that so
+            // the models equal what reading the rows back would return.
+            let stored = |t: chrono::NaiveDateTime| match Dialect::from(backend) {
+                Dialect::Postgres | Dialect::MySql => t.trunc_subsecs(6),
+                Dialect::Sqlite => t,
+            };
+            all_models.extend(chunk.iter().zip(ids).map(|(row, id)| quebec_jobs::Model {
+                id,
+                queue_name: row.queue_name.clone(),
+                class_name: row.class_name.clone(),
+                arguments: row.arguments.clone(),
+                priority: row.priority,
+                active_job_id: Some(row.active_job_id.clone()),
+                scheduled_at: row.scheduled_at.map(stored),
+                finished_at: None,
+                concurrency_key: row.concurrency_key.clone(),
+                created_at: stored(now),
+                updated_at: stored(now),
+                batch_id: row.batch_id,
+            }));
         }
 
         Ok(all_models)
@@ -1118,6 +1201,67 @@ pub mod jobs {
             assert!(sql.trim_end().ends_with(
                 r#"SELECT "class_name" FROM t WHERE "class_name" IS NOT NULL ORDER BY "class_name" ASC"#
             ));
+        }
+
+        fn row_with_arguments(bytes: usize) -> BulkJobRow {
+            BulkJobRow {
+                queue_name: "default".into(),
+                class_name: "Job".into(),
+                arguments: Some("x".repeat(bytes)),
+                priority: 0,
+                active_job_id: "aj".into(),
+                scheduled_at: None,
+                concurrency_key: None,
+                batch_id: None,
+            }
+        }
+
+        fn chunk_lengths(rows: &[BulkJobRow], max_rows: usize, max_bytes: usize) -> Vec<usize> {
+            chunks_within(rows, max_rows, max_bytes)
+                .map(<[BulkJobRow]>::len)
+                .collect()
+        }
+
+        #[test]
+        fn chunks_stop_at_the_row_limit_without_a_byte_budget() {
+            let rows: Vec<_> = (0..7).map(|_| row_with_arguments(10)).collect();
+            assert_eq!(chunk_lengths(&rows, 3, usize::MAX), [3, 3, 1]);
+        }
+
+        #[test]
+        fn chunks_stop_before_the_row_that_crosses_the_byte_budget() {
+            let rows: Vec<_> = (0..5).map(|_| row_with_arguments(40)).collect();
+            let budget = 2 * row_bytes(&rows[0]) + 1;
+            assert_eq!(chunk_lengths(&rows, 100, budget), [2, 2, 1]);
+        }
+
+        #[test]
+        fn a_row_over_the_byte_budget_goes_alone() {
+            let rows = vec![
+                row_with_arguments(10),
+                row_with_arguments(500),
+                row_with_arguments(10),
+            ];
+            let budget = row_bytes(&rows[0]) + 100;
+            assert_eq!(chunk_lengths(&rows, 100, budget), [1, 1, 1]);
+        }
+
+        #[test]
+        fn the_byte_budget_counts_every_string_column() {
+            let mut row = row_with_arguments(0);
+            let bare = row_bytes(&row);
+            row.queue_name = "q".repeat(100);
+            row.class_name = "c".repeat(100);
+            row.active_job_id = "a".repeat(100);
+            row.concurrency_key = Some("k".repeat(100));
+            row.arguments = Some("x".repeat(100));
+            let stored = "default".len() + "Job".len() + "aj".len();
+            assert_eq!(row_bytes(&row), bare - stored + 500);
+        }
+
+        #[test]
+        fn no_rows_make_no_chunks() {
+            assert!(chunk_lengths(&[], 10, 10).is_empty());
         }
     }
 }

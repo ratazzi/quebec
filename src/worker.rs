@@ -4981,12 +4981,39 @@ impl Worker {
     /// Release the next blocked job for `key` in a transaction of its own,
     /// after a slot on it was given back. A failure is logged and left to the
     /// dispatcher's concurrency maintenance.
+    ///
+    /// On MySQL the release's INSERT into ready_executions can deadlock with
+    /// a claim's next-key locks on the same index under REPEATABLE READ.
+    /// InnoDB then rolls the release back whole, so it is run again: left to
+    /// maintenance, the key's blocked jobs would wait out
+    /// `concurrency_maintenance_interval` (600s by default) with the slot
+    /// free. Solid Queue raises here and waits for maintenance.
     async fn release_next_blocked_job(ctx: &Arc<AppContext>, db: &DatabaseConnection, key: &str) {
-        if let Err(e) = crate::dispatcher::Dispatcher::release_one(db, ctx, key).await {
-            warn!(
-                concurrency_key = key,
-                "Failed to release the next blocked job: {:?}", e
-            );
+        let mut attempt = 0;
+        loop {
+            match crate::dispatcher::Dispatcher::release_one(db, ctx, key).await {
+                Ok(_) => return,
+                Err(e)
+                    if attempt < crate::core::MYSQL_DEADLOCK_RETRIES
+                        && crate::core::is_mysql_deadlock_error(&e) =>
+                {
+                    attempt += 1;
+                    debug!(
+                        attempt,
+                        concurrency_key = key,
+                        "Retrying release of the next blocked job after MySQL deadlock"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(10 * u64::from(attempt)))
+                        .await;
+                }
+                Err(e) => {
+                    warn!(
+                        concurrency_key = key,
+                        "Failed to release the next blocked job: {:?}", e
+                    );
+                    return;
+                }
+            }
         }
     }
 

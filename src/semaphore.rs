@@ -104,11 +104,16 @@ where
     // Queue reads it with `lock` outright, since #456): see
     // [`decide_under_lock`]. The lock is taken only then, so open keys stay a
     // single UPDATE.
-    let found = find_value(db, table_config, &key, false).await?;
-    if found.is_some_and(|value| value > 0)
-        && attempt_decrement(db, table_config, key.clone(), expires_at, now).await?
-    {
-        return acquired_semaphore_id(db, table_config, &key).await;
+    //
+    // The read also gives the row's id, so the UPDATE targets that row and
+    // a slot taken on it needs no further read to name its semaphore. Should
+    // the key's semaphore have expired and been recreated since the read,
+    // the UPDATE matches nothing and the locked read below decides.
+    let found = find_slot(db, table_config, &key, false).await?;
+    if let Some((id, value)) = found {
+        if value > 0 && attempt_decrement_by_id(db, table_config, id, expires_at, now).await? {
+            return Ok(Some(id));
+        }
     }
     if found.is_some() {
         if let Some(decided) = decide_under_lock(db, table_config, &key, expires_at, now).await? {
@@ -229,13 +234,11 @@ async fn decide_under_lock<C>(
 where
     C: ConnectionTrait,
 {
-    match find_value(db, table_config, key, true).await? {
-        Some(value) if value > 0 => {
-            let acquired =
-                attempt_decrement(db, table_config, key.to_string(), expires_at, now).await?;
-            id_if_acquired(acquired, db, table_config, key)
-                .await
-                .map(Some)
+    match find_slot(db, table_config, key, true).await? {
+        Some((id, value)) if value > 0 => {
+            // The row is locked, so the decrement can't miss it.
+            let acquired = attempt_decrement_by_id(db, table_config, id, expires_at, now).await?;
+            Ok(Some(acquired.then_some(id)))
         }
         Some(_) => Ok(Some(None)),
         None => Ok(None),
@@ -294,15 +297,15 @@ where
     .transpose()
 }
 
-/// Current value of the semaphore row for `key`, if it exists. With `lock`,
+/// Id and current value of the semaphore row for `key`, if it exists. With `lock`,
 /// a locking read that holds the row until the transaction ends (SQLite has
 /// no row locks; its write transaction already serializes writers).
-async fn find_value<C>(
+async fn find_slot<C>(
     db: &C,
     table_config: &TableConfig,
     key: &str,
     lock: bool,
-) -> Result<Option<i32>, DbErr>
+) -> Result<Option<(i64, i32)>, DbErr>
 where
     C: ConnectionTrait,
 {
@@ -318,7 +321,7 @@ where
         ""
     };
     let sql = format!(
-        "SELECT value FROM {} WHERE {key_col} = {placeholder}{lock_clause}",
+        "SELECT id, value FROM {} WHERE {key_col} = {placeholder}{lock_clause}",
         table_config.semaphores
     );
     db.query_one_raw(Statement::from_sql_and_values(
@@ -327,8 +330,44 @@ where
         vec![key.to_string().into()],
     ))
     .await?
-    .map(|row| row.try_get::<i32>("", "value"))
+    .map(|row| {
+        Ok((
+            row.try_get::<i64>("", "id")?,
+            row.try_get::<i32>("", "value")?,
+        ))
+    })
     .transpose()
+}
+
+/// Take a slot on the semaphore row `id` if it has one free.
+async fn attempt_decrement_by_id<C>(
+    db: &C,
+    table_config: &TableConfig,
+    id: i64,
+    expires_at: NaiveDateTime,
+    now: NaiveDateTime,
+) -> Result<bool, DbErr>
+where
+    C: ConnectionTrait,
+{
+    let backend = db.get_database_backend();
+    let (a, b, c) = match Dialect::from(backend) {
+        Dialect::Postgres => ("$1", "$2", "$3"),
+        Dialect::Sqlite | Dialect::MySql => ("?", "?", "?"),
+    };
+    let sql = format!(
+        "UPDATE {} SET value = value - 1, expires_at = {a}, updated_at = {b} \
+         WHERE id = {c} AND value > 0",
+        table_config.semaphores
+    );
+    let result = db
+        .execute_raw(Statement::from_sql_and_values(
+            backend,
+            sql,
+            vec![expires_at.into(), now.into(), id.into()],
+        ))
+        .await?;
+    Ok(result.rows_affected() > 0)
 }
 
 /// Take one slot from an existing semaphore row if one is free.
