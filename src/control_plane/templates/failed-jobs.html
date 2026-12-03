@@ -1,5 +1,4 @@
 {% extends "base.html" %}
-{% import "_pagination.html" as pagination %}
 
 {% block title %}Failed Jobs - Control Plane{% endblock %}
 
@@ -150,6 +149,6 @@
   </div>
 
   <!-- Pagination -->
-  {{ pagination::bar(base_path=base_path, path="failed-jobs", page=current_page_num, total_pages=total_pages, filter_args=filter_args) }}
+  {{ <pagination.bar base_path={base_path} path="failed-jobs" page={current_page_num} total_pages={total_pages} filter_args={filter_args}/> }}
   </turbo-frame>
 {% endblock %}

@@ -150,7 +150,7 @@ impl ControlPlane {
         Ok(Html(html).into_response())
     }
 
-    #[instrument(skip(state), fields(path = "/failed-jobs/:id/retry"))]
+    #[instrument(skip(state), fields(path = "/failed-jobs/{id}/retry"))]
     pub async fn retry_failed_job(
         State(state): State<Arc<ControlPlane>>,
         headers: HeaderMap,
@@ -174,7 +174,7 @@ impl ControlPlane {
         }
     }
 
-    #[instrument(skip(state), fields(path = "/failed-jobs/:id/delete"))]
+    #[instrument(skip(state), fields(path = "/failed-jobs/{id}/delete"))]
     pub async fn delete_failed_job(
         State(state): State<Arc<ControlPlane>>,
         headers: HeaderMap,

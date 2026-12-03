@@ -47,13 +47,18 @@ impl JobDestination {
     }
 }
 
-const MYSQL_DEADLOCK_RETRIES: u32 = 4;
+pub(crate) const MYSQL_DEADLOCK_RETRIES: u32 = 4;
 
 fn is_mysql_deadlock(error: &TransactionError<DbErr>) -> bool {
-    let TransactionError::Transaction(
-        DbErr::Exec(RuntimeErr::SqlxError(sqlx_error))
-        | DbErr::Query(RuntimeErr::SqlxError(sqlx_error)),
-    ) = error
+    matches!(error, TransactionError::Transaction(error) if is_mysql_deadlock_error(error))
+}
+
+/// Whether MySQL chose this statement's transaction as a deadlock victim
+/// (error 1213). InnoDB has then rolled the whole transaction back, so it can
+/// be run again from the start.
+pub(crate) fn is_mysql_deadlock_error(error: &DbErr) -> bool {
+    let (DbErr::Exec(RuntimeErr::SqlxError(sqlx_error))
+    | DbErr::Query(RuntimeErr::SqlxError(sqlx_error))) = error
     else {
         return false;
     };

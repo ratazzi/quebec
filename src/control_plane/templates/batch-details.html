@@ -1,5 +1,4 @@
 {% extends "base.html" %}
-{% import "_batches.html" as badges %}
 
 {% block title %}Batch {{ batch.id }} - Control Plane{% endblock %}
 
@@ -18,7 +17,7 @@
       <h2 class="text-xl sm:text-2xl font-bold break-words">{% if batch.description %}{{ batch.description }}{% else %}Batch #{{ batch.id }}{% endif %}</h2>
       <p class="text-gray-500 text-sm">ID: {{ batch.id }}{% if batch.active_job_batch_id %} · {{ batch.active_job_batch_id }}{% endif %}</p>
     </div>
-    <div>{{ badges::status_badge(status=batch.status) }}</div>
+    <div>{{ <badges.status_badge status={batch.status}/> }}</div>
   </div>
 
   <div class="grid grid-cols-1 md:grid-cols-2 gap-6 mb-6">
@@ -84,7 +83,7 @@
                 {% if cb.job_id %}
                   <a href="{{ base_path }}/jobs/{{ cb.job_id }}" data-turbo-action="advance" class="text-gray-900 hover:underline">{{ cb.job_class }}</a>
                   <span class="text-gray-500">· {{ cb.queue_name }}</span>
-                  {% if cb.status %}{{ badges::status_badge(status=cb.status) }}{% endif %}
+                  {% if cb.status %}{{ <badges.status_badge status={cb.status}/> }}{% endif %}
                 {% else %}
                   <span class="text-gray-900">{{ cb.job_class }}</span>
                   <span class="text-gray-500">· {{ cb.queue_name }} · not enqueued yet</span>
@@ -142,7 +141,7 @@
                 <div class="text-sm text-gray-500">id: {{ job.id }}</div>
               </td>
               <td class="px-3 py-3 sm:px-6 sm:py-4 whitespace-nowrap text-sm text-gray-900">{{ job.queue_name }}</td>
-              <td class="px-3 py-3 sm:px-6 sm:py-4 whitespace-nowrap">{{ badges::status_badge(status=job.status) }}</td>
+              <td class="px-3 py-3 sm:px-6 sm:py-4 whitespace-nowrap">{{ <badges.status_badge status={job.status}/> }}</td>
               <td class="px-3 py-3 sm:px-6 sm:py-4 whitespace-nowrap text-sm text-gray-900"><span data-controller="localtime" data-localtime-datetime-value="{{ job.created_at }}">{{ job.created_at }}</span></td>
               <td class="px-3 py-3 sm:px-6 sm:py-4 whitespace-nowrap text-sm text-gray-900">{% if job.finished_at %}<span data-controller="localtime" data-localtime-datetime-value="{{ job.finished_at }}">{{ job.finished_at }}</span>{% else %}<span class="text-gray-400">—</span>{% endif %}</td>
             </tr>

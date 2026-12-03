@@ -255,3 +255,37 @@ mod tests {
         assert!(path.ends_with("src/control_plane/static/tailwindcss.js"));
     }
 }
+
+/// Python's `urllib.parse.quote`: everything but alphanumerics and `-._~/`.
+/// tera 1's `urlencode` meant to match it but left `&`, `+`, `%`, `,` and a
+/// few others as they were, so a queue or class name with `&` split the
+/// query string.
+const URLENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'.')
+    .remove(b'_')
+    .remove(b'~')
+    .remove(b'/');
+
+/// tera 2 dropped the `urlencode` filter the templates use for query strings.
+fn urlencode(value: tera::StringInput, _: tera::Kwargs, _: &tera::State) -> String {
+    percent_encoding::utf8_percent_encode(value.as_str(), URLENCODE_SET).to_string()
+}
+
+/// A Tera instance with every template loaded, HTML autoescaping and the
+/// filters the templates need. Templates are added in one batch because the
+/// shared components (`pagination.*`, `recurring.*`, `badges.*`) are defined
+/// in `_*.html` files and referenced from the pages.
+pub fn build_tera() -> tera::Tera {
+    let mut tera = tera::Tera::default();
+    tera.register_filter("urlencode", urlencode);
+    tera.autoescape_on([".html"]);
+    let sources: Vec<(String, String)> = list_templates()
+        .into_iter()
+        .filter_map(|name| get_template_content(&name).map(|content| (name, content)))
+        .collect();
+    if let Err(e) = tera.add_raw_templates(sources) {
+        error!("Failed to load control plane templates: {}", e);
+    }
+    tera
+}

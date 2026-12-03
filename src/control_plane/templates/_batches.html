@@ -1,11 +1,7 @@
-{#
-  Shared fragments for the batch pages. Kept in a macro file: a template that
-  defines its own macros cannot call imported macros that use `self::`
-  (Tera resolves `self` against the caller), which breaks `pagination::bar`.
-  Import order matters too: import `_pagination.html` before this file, or
-  `pagination::bar`'s `self::num` fails to resolve.
-#}
-{% macro status_badge(status) %}
+{# Shared fragments for the batch pages. Components are global to the Tera
+   instance, so pages call them without importing this file:
+     {{ <badges.status_badge status={batch.status}/> }} #}
+{% component badges.status_badge(status) %}
 <span class="px-2 py-1 text-xs font-medium rounded-full
   {% if status == 'failed' %}bg-red-100 text-red-800
   {% elif status == 'completed' or status == 'finished' %}bg-green-100 text-green-800
@@ -15,4 +11,4 @@
   {% else %}bg-gray-100 text-gray-800{% endif %}">
   {{ status | title }}
 </span>
-{% endmacro status_badge %}
+{% endcomponent badges.status_badge %}

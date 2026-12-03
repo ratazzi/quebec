@@ -863,6 +863,14 @@ def _quebec_wait(self):
                 state["shutdown_event"].set()
                 self.graceful_shutdown()
                 break
+            # Quebec stopped itself, e.g. its process row was pruned (it then
+            # stops to be replaced, as in Solid Queue): finish shutting down
+            # and exit, as on SIGTERM, instead of idling with no loops running.
+            if self.is_shutting_down:
+                logger.warning("Quebec is shutting down, leaving the wait loop")
+                state["shutdown_event"].set()
+                self.graceful_shutdown()
+                break
             time.sleep(0.5)
     except KeyboardInterrupt:
         logger.debug("KeyboardInterrupt, shutting down...")
