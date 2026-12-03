@@ -649,6 +649,12 @@ impl Continuable {
         }
     }
 
+    /// Whether a step completed or a cursor moved during this execution,
+    /// like Rails' `Continuation#advanced?`.
+    pub fn advanced(&self) -> bool {
+        self.ctx.lock().map(|ctx| ctx.advanced).unwrap_or(false)
+    }
+
     /// Get the current continuation state for serialization
     pub fn get_state(&self) -> Result<(ContinuationState, i32, bool), String> {
         let ctx = self.ctx.lock().map_err(|_| "Lock poisoned".to_string())?;
