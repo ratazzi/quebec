@@ -48,6 +48,29 @@ Built-in web dashboard for monitoring jobs, queues, and workers in real-time.
 - PostgreSQL
 - MySQL
 
+### MySQL isolation level
+
+Quebec runs every MySQL connection it opens at `READ COMMITTED`, set with
+`SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED` as the connection
+joins the pool. Under InnoDB's default `REPEATABLE READ`, the locking reads
+that claim jobs take gap locks, and releasing the next job of a concurrency
+key inserts into those gaps: under load, concurrency-limited jobs deadlock
+by the thousand and stall until the release is retried. Solid Queue
+recommends the same level for its queue database, and PostgreSQL defaults
+to it. Quebec's own queries are written to be correct at either level.
+
+The setting covers Quebec's connections only, never your application's.
+
+- **Statement-based binary log.** InnoDB can't log writes made at
+  `READ COMMITTED` with `binlog_format=STATEMENT`, so on such a server Quebec
+  leaves the server's level in place and logs a warning once. Use
+  `binlog_format=ROW` (the default since MySQL 5.7.7) to get `READ COMMITTED`.
+- **Unknown format or refused setting.** If Quebec can't read the binary log
+  format, or the server rejects the `SET` (some proxies do), the connection
+  keeps the server's level and Quebec logs a warning once.
+- **Turning it off.** Pass `mysql_read_committed=False` to `Quebec(...)`, or
+  set `QUEBEC_MYSQL_READ_COMMITTED=false`, to keep the server's level.
+
 ### Upgrading an existing PostgreSQL deployment
 
 On PostgreSQL only, Quebec no longer creates the `(key, value)` and
