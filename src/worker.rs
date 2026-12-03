@@ -169,6 +169,14 @@ pub struct Runnable {
     pub exclusive: bool,
 }
 
+/// Pause between cleanup batches; false if shutdown began meanwhile.
+async fn pause_unless_shutdown(shutdown: &CancellationToken) -> bool {
+    tokio::select! {
+        _ = shutdown.cancelled() => false,
+        _ = tokio::time::sleep(std::time::Duration::from_millis(300)) => true,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ContinuationInfo {
     pub(crate) state: crate::continuation::ContinuationState,
@@ -4376,19 +4384,19 @@ impl Worker {
     }
 
     /// Clear finished jobs older than the configured threshold.
-    /// Called periodically to clean up completed jobs.
-    /// Returns the total number of jobs deleted.
-    async fn clear_finished_jobs(&self) -> Result<u64> {
+    /// Called periodically to clean up completed jobs, in a task of its own
+    /// (see `spawn_cleanup`). Returns the total number of jobs deleted.
+    async fn clear_finished_jobs(ctx: Arc<AppContext>) -> Result<u64> {
         // Skip if preserve_finished_jobs is false (jobs are deleted immediately after completion)
-        if !self.ctx.preserve_finished_jobs {
+        if !ctx.preserve_finished_jobs {
             return Ok(0);
         }
 
-        let db = self.ctx.get_db().await?;
-        let table_config = self.ctx.table_config.clone();
-        let batch_size = self.ctx.cleanup_batch_size;
-        let clear_after = self.ctx.clear_finished_jobs_after;
-        let graceful_shutdown = self.ctx.graceful_shutdown.clone();
+        let db = ctx.get_db().await?;
+        let table_config = ctx.table_config.clone();
+        let batch_size = ctx.cleanup_batch_size;
+        let clear_after = ctx.clear_finished_jobs_after;
+        let graceful_shutdown = ctx.graceful_shutdown.clone();
 
         // Calculate the cutoff timestamp
         let finished_before = chrono::Utc::now().naive_utc()
@@ -4430,7 +4438,9 @@ impl Worker {
             }
 
             // Sleep briefly between batches to reduce database pressure
-            tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+            if !pause_unless_shutdown(&graceful_shutdown).await {
+                break;
+            }
         }
 
         if total_deleted > 0 {
@@ -4441,7 +4451,7 @@ impl Worker {
         }
 
         // Succeeded batches age out on the same schedule; failed ones are kept.
-        if self.ctx.ensure_batches(db.as_ref()).await {
+        if ctx.ensure_batches(db.as_ref()).await {
             let mut batches_deleted = 0u64;
             while !graceful_shutdown.is_cancelled() {
                 let deleted = query_builder::batches::delete_finished_before(
@@ -4458,7 +4468,9 @@ impl Worker {
                 if deleted < batch_size {
                     continue;
                 }
-                tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
+                if !pause_unless_shutdown(&graceful_shutdown).await {
+                    break;
+                }
             }
             if batches_deleted > 0 {
                 info!(
@@ -4469,6 +4481,35 @@ impl Worker {
         }
 
         Ok(total_deleted)
+    }
+
+    /// Wait for a running cleanup to stop, at most `wait`, then abort it, so
+    /// it doesn't outlive the worker's loop.
+    async fn stop_cleanup(task: Option<tokio::task::JoinHandle<()>>, wait: std::time::Duration) {
+        let Some(mut task) = task else { return };
+        if tokio::time::timeout(wait, &mut task).await.is_err() {
+            task.abort();
+            debug!("Aborted finished-job cleanup still running at shutdown");
+        }
+    }
+
+    /// Clear finished jobs in a task of its own, so a long backlog doesn't
+    /// hold up claiming, heartbeats or shutdown in the main loop. Skips the
+    /// tick while the previous run is still going.
+    fn spawn_cleanup(&self, running: &mut Option<tokio::task::JoinHandle<()>>) {
+        if running.as_ref().is_some_and(|task| !task.is_finished()) {
+            debug!("Previous finished-job cleanup still running; skipping this tick");
+            return;
+        }
+        let ctx = self.ctx.clone();
+        *running = Some(tokio::spawn(
+            async move {
+                if let Err(e) = Self::clear_finished_jobs(ctx).await {
+                    warn!("Failed to clear finished jobs: {}", e);
+                }
+            }
+            .in_current_span(),
+        ));
     }
 
     /// Release claimed executions for a process back to ready state during
@@ -5395,6 +5436,7 @@ impl Worker {
             std::time::Duration::from_secs(3600) // dummy interval when disabled
         };
         let mut cleanup_interval = tokio::time::interval(cleanup_duration);
+        let mut cleanup_task: Option<tokio::task::JoinHandle<()>> = None;
         let memory_check_enabled = self.ctx.worker_max_rss_bytes.is_some();
         let memory_check_duration = if memory_check_enabled {
             self.ctx
@@ -5495,6 +5537,9 @@ impl Worker {
                     if self.ctx.worker_memory_recycle_requested.load(Ordering::Relaxed) {
                         if self.should_exit_for_worker_memory_recycle(process.id).await {
                             info!("Worker memory recycle drained or timed out; exiting with planned recycle status");
+                            // Only quiet is cancelled here, which a cleanup
+                            // doesn't watch: abort it.
+                            Self::stop_cleanup(cleanup_task.take(), std::time::Duration::ZERO).await;
                             self.shutdown_worker_process(&process, std::time::Duration::ZERO).await?;
                             let metrics = self.ctx.job_metrics.clone();
                             let _ = tokio::task::spawn_blocking(move || metrics.recorder().stop()).await;
@@ -5521,9 +5566,7 @@ impl Worker {
                 }
                 // Periodic cleanup: clear finished jobs older than threshold (if enabled)
                 _ = cleanup_interval.tick(), if cleanup_enabled => {
-                    if let Err(e) = self.clear_finished_jobs().await {
-                        warn!("Failed to clear finished jobs: {}", e);
-                    }
+                    self.spawn_cleanup(&mut cleanup_task);
                 }
                 // Detect supervisor death: if our ppid changed we were reparented
                 // (usually to init/launchd), so shut down gracefully. Only armed
@@ -5546,6 +5589,8 @@ impl Worker {
                     // fraction of shutdown_timeout so the outer graceful_shutdown
                     // block_on still has budget to run the release and on_stop
                     // below before its own timeout fires.
+                    // A cleanup stops at its next batch once shutdown begins.
+                    Self::stop_cleanup(cleanup_task.take(), std::time::Duration::from_secs(2)).await;
                     self.shutdown_worker_process(
                         &process,
                         self.ctx.effective_shutdown_timeout().mul_f64(0.8),
