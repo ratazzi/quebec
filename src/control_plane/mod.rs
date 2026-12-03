@@ -48,20 +48,7 @@ impl ControlPlane {
     pub fn new(ctx: Arc<AppContext>) -> Self {
         let start = Instant::now();
 
-        // Initialize Tera
-        let mut tera = Tera::default();
-
-        // Add all templates
-        for template_name in templates::list_templates() {
-            if let Some(content) = templates::get_template_content(&template_name) {
-                if let Err(e) = tera.add_raw_template(&template_name, &content) {
-                    error!("Failed to add template {}: {}", template_name, e);
-                }
-            }
-        }
-
-        // Set automatic HTML escaping
-        tera.autoescape_on(vec!["html"]);
+        let tera = templates::build_tera();
 
         // Output final template list
         let template_list = tera.get_template_names().collect::<Vec<_>>();
@@ -153,17 +140,17 @@ impl ControlPlane {
 
     pub fn build_router(self: Arc<Self>) -> Router {
         Router::new()
-            .route("/static/:filename", get(Self::static_file))
+            .route("/static/{filename}", get(Self::static_file))
             .route("/", get(Self::overview))
             .route("/queues", get(Self::queues))
-            .route("/queues/:name", get(Self::queue_details))
+            .route("/queues/{name}", get(Self::queue_details))
             .route("/queues/all/pause", post(Self::pause_all_queues))
             .route("/queues/all/resume", post(Self::resume_all_queues))
-            .route("/queues/:name/pause", post(Self::pause_queue))
-            .route("/queues/:name/resume", post(Self::resume_queue))
+            .route("/queues/{name}/pause", post(Self::pause_queue))
+            .route("/queues/{name}/resume", post(Self::resume_queue))
             .route("/failed-jobs", get(Self::failed_jobs))
-            .route("/failed-jobs/:id/retry", post(Self::retry_failed_job))
-            .route("/failed-jobs/:id/delete", post(Self::delete_failed_job))
+            .route("/failed-jobs/{id}/retry", post(Self::retry_failed_job))
+            .route("/failed-jobs/{id}/delete", post(Self::delete_failed_job))
             .route("/failed-jobs/all/retry", post(Self::retry_all_failed_jobs))
             .route(
                 "/failed-jobs/all/delete",
@@ -171,12 +158,12 @@ impl ControlPlane {
             )
             .route("/in-progress-jobs", get(Self::in_progress_jobs))
             .route("/blocked-jobs", get(Self::blocked_jobs))
-            .route("/blocked-jobs/:id/unblock", post(Self::unblock_job))
-            .route("/blocked-jobs/:id/cancel", post(Self::cancel_blocked_job))
+            .route("/blocked-jobs/{id}/unblock", post(Self::unblock_job))
+            .route("/blocked-jobs/{id}/cancel", post(Self::cancel_blocked_job))
             .route("/blocked-jobs/all/unblock", post(Self::unblock_all_jobs))
             .route("/scheduled-jobs", get(Self::scheduled_jobs))
             .route(
-                "/scheduled-jobs/:id/cancel",
+                "/scheduled-jobs/{id}/cancel",
                 post(Self::cancel_scheduled_job),
             )
             .route("/recurring-jobs", get(Self::recurring_jobs))
@@ -184,16 +171,22 @@ impl ControlPlane {
                 "/recurring-jobs/schedule",
                 get(Self::recurring_jobs_schedule),
             )
-            .route("/recurring-jobs/:id/run", post(Self::run_recurring_job_now))
-            .route("/recurring-jobs/:id/pause", post(Self::pause_recurring_job))
             .route(
-                "/recurring-jobs/:id/resume",
+                "/recurring-jobs/{id}/run",
+                post(Self::run_recurring_job_now),
+            )
+            .route(
+                "/recurring-jobs/{id}/pause",
+                post(Self::pause_recurring_job),
+            )
+            .route(
+                "/recurring-jobs/{id}/resume",
                 post(Self::resume_recurring_job),
             )
             .route("/finished-jobs", get(Self::finished_jobs))
             .route("/batches", get(Self::batches))
-            .route("/batches/:id", get(Self::batch_details))
-            .route("/jobs/:id", get(Self::job_details))
+            .route("/batches/{id}", get(Self::batch_details))
+            .route("/jobs/{id}", get(Self::job_details))
             .route("/stats", get(Self::stats))
             .route("/workers", get(Self::workers))
             .route("/health", get(Self::health))

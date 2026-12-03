@@ -1,4 +1,5 @@
 use crate::error::{QuebecError, Result};
+use croner::parser::{CronParser, Seconds, Year};
 use croner::Cron;
 use english_to_cron::str_cron_syntax;
 use sea_orm::{ConnectOptions, Database, DatabaseConnection, DbErr};
@@ -2165,12 +2166,15 @@ fn parse_cron(expr: &str) -> std::result::Result<Cron, croner::errors::CronError
             .and_then(|offset| fields.get(offset + i))
             .is_some_and(|f| f.starts_with('*') || f.starts_with('?'))
     };
-    let mut cron = Cron::new(expr);
-    cron.with_seconds_optional();
-    if day_field_unrestricted(2) || day_field_unrestricted(4) {
-        cron.with_dom_and_dow();
-    }
-    cron.parse()
+    // croner 4+ rejects `5/5` shorthand steps and croner 3+ accepts a 7th
+    // (year) field; keep both as croner 2 parsed them.
+    CronParser::builder()
+        .seconds(Seconds::Optional)
+        .year(Year::Disallowed)
+        .sloppy_ranges(true)
+        .dom_and_dow(day_field_unrestricted(2) || day_field_unrestricted(4))
+        .build()
+        .parse(expr)
 }
 
 /// Whether `schedule` is laid out as cron fields (`61 3 * * MON`,

@@ -20,17 +20,34 @@ pub fn ticker(period: std::time::Duration) -> tokio::time::Interval {
 
 /// Generate a 12-character lowercase alphanumeric job ID using nanoid.
 ///
-/// Draws from `rand::thread_rng` rather than nanoid's default, which seeds a
-/// fresh `StdRng` from the OS for every id (a `getentropy` syscall per job,
-/// visible in bulk enqueue profiles). `thread_rng` is a CSPRNG reseeded from
-/// the OS periodically and after `fork`, so forked workers do not repeat ids.
+/// Draws from `rand::rng()` (the thread-local CSPRNG) rather than nanoid's
+/// default, which seeds a fresh `StdRng` from the OS for every id (a
+/// `getentropy` syscall per job, visible in bulk enqueue profiles).
+///
+/// Since rand 0.9 the thread-local generator is no longer reseeded after
+/// `fork`: a thread that made ids before the fork (an app that enqueues and
+/// then forks, the supervisor's own thread) would hand every child the same
+/// generator state and the same id sequence. So the generator is reseeded
+/// from the OS the first time a thread draws an id in a new process.
 pub fn generate_job_id() -> String {
     nanoid::nanoid!(12, &NANOID_ALPHABET, |size| {
-        use rand::Rng;
+        use rand::RngExt;
+        let mut rng = rand::rng();
+        reseed_after_fork(&mut rng);
         let mut bytes = vec![0u8; size];
-        rand::thread_rng().fill(&mut bytes[..]);
+        rng.fill(&mut bytes[..]);
         bytes
     })
+}
+
+fn reseed_after_fork(rng: &mut rand::rngs::ThreadRng) {
+    thread_local! {
+        static SEEDED_IN: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+    let pid = std::process::id();
+    if SEEDED_IN.with(|seeded| seeded.replace(pid)) != pid {
+        rng.reseed().expect("could not reseed the job id generator");
+    }
 }
 
 /// Read a job class's queue priority, preferring the Pythonic `priority` attribute

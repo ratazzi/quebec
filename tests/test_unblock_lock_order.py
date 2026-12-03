@@ -50,7 +50,14 @@ def _lock_waiters(engine) -> int:
             "WHERE datname = current_database() AND wait_event_type = 'Lock'"
         )
     else:
-        sql = "SELECT COUNT(*) FROM information_schema.innodb_trx WHERE trx_state = 'LOCK WAIT'"
+        # information_schema.innodb_trx is a cache InnoDB refreshes on its own
+        # schedule and can leave out a transaction that is already waiting.
+        sql = (
+            "SELECT COUNT(*) FROM performance_schema.data_lock_waits w "
+            "JOIN performance_schema.data_locks l "
+            "ON l.ENGINE_LOCK_ID = w.REQUESTING_ENGINE_LOCK_ID "
+            "WHERE l.OBJECT_SCHEMA = DATABASE()"
+        )
     return _scalar(engine, sql)
 
 

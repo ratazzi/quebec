@@ -4307,7 +4307,7 @@ impl PyQuebec {
     /// Cancel a blocked job: remove both the blocked_execution and the job
     /// row entirely.
     ///
-    /// Mirrors the control-plane ``POST /blocked-jobs/:id/cancel`` action.
+    /// Mirrors the control-plane ``POST /blocked-jobs/{id}/cancel`` action.
     ///
     /// Returns:
     ///     bool: True if a blocked execution existed and was cancelled,
@@ -4351,7 +4351,7 @@ impl PyQuebec {
     /// Cancel a scheduled job: mark it finished and remove the
     /// scheduled_execution row.
     ///
-    /// Mirrors the control-plane ``POST /scheduled-jobs/:id/cancel`` action.
+    /// Mirrors the control-plane ``POST /scheduled-jobs/{id}/cancel`` action.
     ///
     /// Returns:
     ///     bool: True if a scheduled execution existed and was cancelled,
@@ -4495,7 +4495,7 @@ impl PyQuebec {
 
     /// Enqueue a recurring task immediately, bypassing its cron schedule.
     ///
-    /// Mirrors the control-plane ``POST /recurring-jobs/:id/run-now`` action,
+    /// Mirrors the control-plane ``POST /recurring-jobs/{id}/run-now`` action,
     /// but takes the task ``key`` (the schedule's user-facing name) instead
     /// of the internal row id. Each call uses ``now()`` for the recurring
     /// run's ``scheduled_at``, so back-to-back calls each enqueue a fresh
