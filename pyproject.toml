@@ -1,6 +1,6 @@
 [project]
 name = "quebec"
-version = "0.4.4"
+version = "0.5.0b1"
 requires-python = ">=3.9"
 classifiers = [
   "Programming Language :: Rust",
