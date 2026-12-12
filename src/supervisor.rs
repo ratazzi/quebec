@@ -8,13 +8,14 @@
 
 #![allow(dead_code)]
 
-use crate::context::AppContext;
+use crate::context::{AppContext, TableConfig};
+use crate::entities::quebec_claimed_executions;
 use crate::error::Result;
 use crate::process::{ProcessInfo, ProcessTrait};
 use crate::query_builder;
 use crate::worker::Worker;
 use async_trait::async_trait;
-use sea_orm::DatabaseConnection;
+use sea_orm::{DatabaseConnection, DbErr, TransactionTrait};
 use std::sync::Arc;
 
 use tracing::{info, warn};
@@ -128,21 +129,56 @@ impl Supervisor {
         }
         let mut pruned = 0usize;
         for p in stale {
+            // Atomically delete the process row (only if still stale) AND list
+            // its claimed executions in one short transaction:
+            //   1. If the worker refreshed its heartbeat (or another pruner
+            //      already deleted the row), `None` is returned and its claims
+            //      are never touched.
+            //   2. If listing `claimed_executions` fails transiently, the
+            //      transaction rolls back the process delete so the stale row
+            //      stays visible to the next maintenance tick.
+            let claimed = match prune_process_and_list_claims(
+                db.as_ref(),
+                &table_config,
+                p.id,
+                Some(threshold),
+            )
+            .await
+            {
+                Ok(Some(claimed)) => claimed,
+                Ok(None) => {
+                    info!(
+                        "Supervisor maintenance: skipped process {} (pid={}, host={:?}): heartbeat recovered or already pruned",
+                        p.id, p.pid, p.hostname
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    warn!(
+                        "Supervisor maintenance: failed to prune process {}: {}",
+                        p.id, e
+                    );
+                    continue;
+                }
+            };
+            pruned += 1;
+
             // Solid Queue's ProcessPrunedError: the row was reaped for a stale
             // heartbeat, not seen exiting, so say when it was last heard from.
             let reason = format!(
                 "Process was found dead and pruned (last heartbeat at: {})",
                 p.last_heartbeat_at
             );
-            match fail_claimed_by_process_id_inner(&self.ctx, db.as_ref(), p.id, Some(&reason))
-                .await
-            {
-                Ok((_, deleted)) => pruned += deleted as usize,
-                Err(e) => warn!(
-                    "Supervisor maintenance: failed to prune process {}: {}",
-                    p.id, e
-                ),
-            }
+            fail_claimed_for_pruned_process(
+                &self.ctx,
+                db.as_ref(),
+                p.id,
+                p.pid,
+                p.hostname.as_deref(),
+                &claimed,
+                &reason,
+            )
+            .await;
         }
 
         // Any claimed row whose process is already gone is orphaned; fail it so
@@ -199,6 +235,49 @@ fn crashed_message(process_id: i64, pid: i32, hostname: Option<&str>) -> String 
     format!("Child process {process_id} (pid={pid}{host}) crashed")
 }
 
+/// Atomically delete `process_id` (optionally gated on `last_heartbeat_at <
+/// stale_before`) and load its claimed executions in a single short
+/// transaction. Returns `Ok(None)` if the row did not match (heartbeat
+/// recovered or already pruned). If loading claims fails transiently, the
+/// transaction rolls back the process delete so the next maintenance tick can
+/// retry cleanly instead of stranding claims on standalone workers.
+pub(crate) async fn prune_process_and_list_claims(
+    db: &DatabaseConnection,
+    table_config: &TableConfig,
+    process_id: i64,
+    stale_before: Option<chrono::NaiveDateTime>,
+) -> std::result::Result<Option<Vec<quebec_claimed_executions::Model>>, DbErr> {
+    let table_config = table_config.clone();
+    db.transaction::<_, Option<Vec<quebec_claimed_executions::Model>>, DbErr>(|txn| {
+        Box::pin(async move {
+            let deleted = match stale_before {
+                Some(threshold) => {
+                    query_builder::processes::prune_if_stale(
+                        txn,
+                        &table_config,
+                        process_id,
+                        threshold,
+                    )
+                    .await?
+                }
+                None => query_builder::processes::prune(txn, &table_config, process_id).await?,
+            };
+            if deleted == 0 {
+                return Ok(None);
+            }
+            let claimed = query_builder::claimed_executions::find_by_process_id(
+                txn,
+                &table_config,
+                process_id,
+            )
+            .await?;
+            Ok(Some(claimed))
+        })
+    })
+    .await
+    .map_err(crate::dispatcher::flatten_txn_err)
+}
+
 async fn fail_claimed_by_process_id_inner(
     ctx: &Arc<AppContext>,
     db: &DatabaseConnection,
@@ -218,29 +297,57 @@ async fn fail_claimed_by_process_id_inner(
         }
     };
 
+    // Unconditionally delete the process row and snapshot its claims in one
+    // short transaction: this path is called when the OS confirmed the child
+    // exited (so its heartbeat may still be recent), serializes against
+    // concurrent pruners, and rolls back if listing claims fails transiently.
+    let Some(claimed) = prune_process_and_list_claims(db, &table_config, process_id, None).await?
+    else {
+        warn!(
+            "Supervisor: process row {} already pruned, skipping claim cleanup",
+            process_id
+        );
+        return Ok((0, 0));
+    };
+
     let error_msg = reason.map_or_else(
         || crashed_message(process_id, process_pid, process_hostname.as_deref()),
         str::to_string,
     );
 
-    let claimed =
-        query_builder::claimed_executions::find_by_process_id(db, &table_config, process_id)
-            .await?;
+    let failed = fail_claimed_for_pruned_process(
+        ctx,
+        db,
+        process_id,
+        process_pid,
+        process_hostname.as_deref(),
+        &claimed,
+        &error_msg,
+    )
+    .await;
 
-    // Per-row best-effort. We deliberately trade the old single-transaction
-    // atomicity (fail-all-rows + prune as one unit) for best-effort cleanup
-    // backed by the orphan-sweep: each row's `fail_claimed` runs in
-    // its OWN small transaction so a single row's failure (e.g. an experimental
-    // queue-slot release error) rolls back only that row, not its siblings or
-    // the process prune. The process row is pruned regardless of whether some
-    // rows failed — once the row is gone, `fail_orphaned_executions` (which
-    // matches claimed rows whose process row no longer exists) becomes the
-    // safety net that reclaims the leftovers.
+    Ok((failed, 1))
+}
+
+/// Fail all claimed executions belonging to a process row that has ALREADY
+/// been deleted. Runs per-row best-effort so a single row's failure (e.g. an
+/// experimental queue-slot release error) rolls back only that row and leaves
+/// leftovers to the orphan-sweep (which matches claims whose process row no
+/// longer exists).
+async fn fail_claimed_for_pruned_process(
+    ctx: &Arc<AppContext>,
+    db: &DatabaseConnection,
+    process_id: i64,
+    process_pid: i32,
+    process_hostname: Option<&str>,
+    claimed: &[quebec_claimed_executions::Model],
+    error_msg: &str,
+) -> u64 {
     let mut failed = 0u64;
-    for execution in &claimed {
+    for execution in claimed {
         let job_id = execution.job_id;
         let execution_id = execution.id;
-        let result = Worker::fail_claimed(ctx, db, job_id, execution_id, &error_msg).await;
+        let result = Worker::fail_claimed(ctx, db, job_id, execution_id, error_msg).await;
 
         match result {
             Ok((true, released)) => {
@@ -255,10 +362,6 @@ async fn fail_claimed_by_process_id_inner(
         }
     }
 
-    // Prune the process row even if some rows failed: this hands the leftovers
-    // to the orphan-sweep.
-    let deleted = query_builder::processes::prune(db, &table_config, process_id).await?;
-
     warn!(
         "Supervisor reaped process {} (pid={}, host={:?}), failed {} of {} claimed job(s)",
         process_id,
@@ -268,7 +371,7 @@ async fn fail_claimed_by_process_id_inner(
         claimed.len()
     );
 
-    Ok((failed, deleted))
+    failed
 }
 
 #[async_trait]
@@ -284,7 +387,84 @@ impl ProcessTrait for Supervisor {
 
 #[cfg(test)]
 mod tests {
-    use super::crashed_message;
+    use super::{crashed_message, Supervisor};
+    use crate::context::AppContext;
+    use crate::{query_builder, schema_builder};
+    use sea_orm::{ConnectOptions, ConnectionTrait, Database, DbBackend, Statement};
+    use std::sync::Arc;
+
+    async fn setup_sqlite_ctx() -> Arc<AppContext> {
+        pyo3::Python::initialize();
+        let mut opt = ConnectOptions::new("sqlite::memory:");
+        opt.max_connections(1);
+        let db = Arc::new(Database::connect(opt.clone()).await.unwrap());
+        let ctx = Arc::new(AppContext::new(
+            crate::database_url::DatabaseUrl::parse("sqlite::memory:").unwrap(),
+            Some(db.clone()),
+            opt,
+            None,
+        ));
+        schema_builder::setup_database(db.as_ref(), &ctx.table_config)
+            .await
+            .unwrap();
+        ctx
+    }
+
+    async fn seed_worker_with_claim(
+        ctx: &AppContext,
+        pid: i32,
+        name: &str,
+        stale: bool,
+    ) -> (i64, i64) {
+        let db = ctx.get_db().await.unwrap();
+        let tc = &ctx.table_config;
+        let proc_id = query_builder::processes::insert(
+            db.as_ref(),
+            tc,
+            "Worker",
+            pid,
+            Some("test-host"),
+            None,
+            name,
+        )
+        .await
+        .unwrap();
+        if stale {
+            db.execute_raw(Statement::from_string(
+                DbBackend::Sqlite,
+                format!(
+                    "UPDATE {} SET last_heartbeat_at = '2000-01-01 00:00:00.000000' WHERE id = {}",
+                    tc.processes, proc_id
+                ),
+            ))
+            .await
+            .unwrap();
+        }
+        let job_id = query_builder::jobs::insert(
+            db.as_ref(),
+            tc,
+            "default",
+            "TestJob",
+            Some("[]"),
+            0,
+            Some(&format!("ajid-{name}")),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        query_builder::claimed_executions::insert(
+            db.as_ref(),
+            tc,
+            job_id,
+            Some(proc_id),
+            chrono::Utc::now().naive_utc(),
+        )
+        .await
+        .unwrap();
+        (proc_id, job_id)
+    }
 
     #[test]
     fn crashed_message_prints_hostname_without_option_wrapper() {
@@ -295,6 +475,117 @@ mod tests {
         assert_eq!(
             crashed_message(7, 4242, None),
             "Child process 7 (pid=4242) crashed"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_maintenance_skips_process_whose_heartbeat_recovers_mid_sweep() {
+        let ctx = setup_sqlite_ctx().await;
+        let db = ctx.get_db().await.unwrap();
+        let tc = &ctx.table_config;
+
+        let (proc_a, job_a) = seed_worker_with_claim(&ctx, 1001, "worker-a", true).await;
+        let (proc_b, job_b) = seed_worker_with_claim(&ctx, 1002, "worker-b", true).await;
+
+        // Simulate Worker B refreshing its heartbeat while Supervisor is
+        // pruning Worker A (after both were returned by `find_prunable`).
+        let fresh_ts = chrono::Utc::now()
+            .naive_utc()
+            .format("%Y-%m-%d %H:%M:%S%.6f")
+            .to_string();
+        db.execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            format!(
+                "CREATE TRIGGER recover_b_on_a_prune \
+                 AFTER DELETE ON {table} \
+                 WHEN OLD.id = {proc_a} \
+                 BEGIN \
+                   UPDATE {table} SET last_heartbeat_at = '{fresh_ts}' WHERE id = {proc_b}; \
+                 END;",
+                table = tc.processes
+            ),
+        ))
+        .await
+        .unwrap();
+
+        let sup = Supervisor::new(ctx.clone());
+        let (pruned, orphaned) = sup.run_maintenance(None).await.unwrap();
+        assert_eq!((pruned, orphaned), (1, 0));
+
+        // Worker A: pruned and its claimed job moved to failed_executions.
+        assert!(
+            query_builder::processes::find_by_id(db.as_ref(), tc, proc_a)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            query_builder::claimed_executions::find_by_job_id(db.as_ref(), tc, job_a)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            query_builder::failed_executions::find_by_job_id(db.as_ref(), tc, job_a)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Worker B: heartbeat recovered before its turn, so both its process
+        // row and its claimed execution must remain untouched.
+        assert!(
+            query_builder::processes::find_by_id(db.as_ref(), tc, proc_b)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            query_builder::claimed_executions::find_by_job_id(db.as_ref(), tc, job_b)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            query_builder::failed_executions::find_by_job_id(db.as_ref(), tc, job_b)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn fail_claimed_by_process_id_reaps_crashed_child_with_fresh_heartbeat() {
+        let ctx = setup_sqlite_ctx().await;
+        let db = ctx.get_db().await.unwrap();
+        let tc = &ctx.table_config;
+
+        let (proc_id, job_id) = seed_worker_with_claim(&ctx, 2001, "worker-fresh", false).await;
+
+        let sup = Supervisor::new(ctx.clone());
+        let failed = sup
+            .fail_claimed_by_process_id(proc_id, Some("Child killed by SIGKILL"))
+            .await
+            .unwrap();
+        assert_eq!(failed, 1);
+
+        assert!(
+            query_builder::processes::find_by_id(db.as_ref(), tc, proc_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            query_builder::claimed_executions::find_by_job_id(db.as_ref(), tc, job_id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            query_builder::failed_executions::find_by_job_id(db.as_ref(), tc, job_id)
+                .await
+                .unwrap()
+                .is_some()
         );
     }
 }
