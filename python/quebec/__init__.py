@@ -275,7 +275,8 @@ class Batch:
 
     Counters follow Solid Queue: ``total_jobs`` counts logical jobs (a retry
     is not a new job), discarded jobs count as completed, and a manual retry
-    of a failed job does not rejoin its batch.
+    of a failed job re-tracks it while its batch is still unfinished (without
+    rejoining an already-finished batch).
 
     Nested contexts for the same Quebec instance share a database transaction.
     Jobs become visible and batches start after the outermost successful exit;
