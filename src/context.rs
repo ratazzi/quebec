@@ -738,6 +738,12 @@ pub struct AppContext {
     /// Kept as (process id, the `created_at` stamp the claim wrote); none was
     /// handed to a thread, so they go back to ready once the database answers.
     pub lost_claims: Mutex<Vec<(i64, chrono::NaiveDateTime)>>,
+    /// Already-executed claims whose `after_executed` AND emergency
+    /// `fail_claimed` both failed (e.g. `failed_executions` was unwritable).
+    /// Kept as `(job_id, claimed_id)` so the worker's maintenance tick retries
+    /// `fail_claimed` once the DB recovers instead of deleting the claimed row
+    /// and silently losing the job.
+    pub cleanup_retries: Mutex<Vec<(i64, i64)>>,
     /// When each process row registered here last had a heartbeat written,
     /// keyed by its id; see `ProcessTrait::heartbeat`.
     pub persisted_heartbeats: Mutex<HashMap<i64, chrono::NaiveDateTime>>,
@@ -1064,6 +1070,28 @@ impl AppContext {
     /// Take every remembered lost claim, leaving none behind.
     pub fn take_lost_claims(&self) -> Vec<(i64, chrono::NaiveDateTime)> {
         std::mem::take(&mut *self.lost_claims.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Remember an already-executed claim whose emergency `fail_claimed` failed
+    /// so the maintenance tick retries recording the failure once the DB recovers.
+    pub fn record_cleanup_retry(&self, job_id: i64, claimed_id: i64) {
+        let mut retries = self
+            .cleanup_retries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !retries.iter().any(|&(_, cid)| cid == claimed_id) {
+            retries.push((job_id, claimed_id));
+        }
+    }
+
+    /// Take every remembered cleanup retry, leaving none behind.
+    pub fn take_cleanup_retries(&self) -> Vec<(i64, i64)> {
+        std::mem::take(
+            &mut *self
+                .cleanup_retries
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
     }
 
     /// Remove `id` from the claim ledger. Poison-recovering.
@@ -1521,6 +1549,7 @@ impl AppContext {
             proc_slot: None,
             claim_ledger: Arc::new(std::sync::Mutex::new(HashMap::new())),
             lost_claims: Mutex::new(Vec::new()),
+            cleanup_retries: Mutex::new(Vec::new()),
             persisted_heartbeats: Mutex::new(HashMap::new()),
             last_claim_stamp_us: AtomicI64::new(0),
             worker_memory_recycle_requested: AtomicBool::new(false),
@@ -1748,6 +1777,7 @@ impl AppContext {
             // parent (whose claims belong to a different process record).
             claim_ledger: Arc::new(std::sync::Mutex::new(HashMap::new())),
             lost_claims: Mutex::new(Vec::new()),
+            cleanup_retries: Mutex::new(Vec::new()),
             persisted_heartbeats: Mutex::new(HashMap::new()),
             last_claim_stamp_us: AtomicI64::new(0),
             worker_memory_recycle_requested: AtomicBool::new(false),

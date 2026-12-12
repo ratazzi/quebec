@@ -1658,6 +1658,18 @@ impl PyQuebec {
         })
     }
 
+    /// Run exactly the emergency-cleanup reconcile the maintenance tick runs:
+    /// retry `fail_claimed` for already-executed claims whose emergency
+    /// `fail_claimed` earlier failed. Test-only hook for regression tests.
+    fn _run_cleanup_reconcile_once(&self, py: Python<'_>) {
+        let worker = self.worker.clone();
+        py.detach(|| {
+            self.rt.block_on(async move {
+                worker.run_cleanup_reconcile_once_for_test().await;
+            })
+        })
+    }
+
     /// Load the persisted `claimed_executions` row by id and push it into the
     /// dispatch-retry set, simulating a residual whose dispatch-failure requeue
     /// also failed. Test-only hook for seeding a reconcile scenario.

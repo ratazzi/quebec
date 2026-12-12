@@ -2199,30 +2199,22 @@ impl Execution {
                         .await;
                 }
                 if let Err(e) = fail_result {
-                    // Fallback: at minimum delete the claimed record to unblock the worker.
-                    // The transactional attempt rolled back; a delete-only
-                    // fallback still lets the worker drain if recovery fails.
-                    warn!(
-                    "fail_claimed_execution also failed for job {}: {:?}, falling back to delete claimed only",
-                    job_id, e
-                );
-                    if let Err(e2) = query_builder::claimed_executions::delete_by_id(
-                        cleanup_db.as_ref(),
-                        &table_config_orig,
-                        claimed_id,
-                    )
-                    .await
-                    {
-                        error!(
-                            "Emergency cleanup also failed for claimed_execution {}: {:?}",
-                            claimed_id, e2
-                        );
-                    }
+                    // Do NOT fall back to deleting `claimed_executions` alone:
+                    // doing so would drop the job's only recovery anchor,
+                    // leaving an unfinished job with no execution rows (and
+                    // any `batch_executions` row permanently stalled). Keep
+                    // the claimed row so either the worker's maintenance
+                    // retry or the DB orphan-sweep can record the failure and
+                    // release batch/queue state once the database recovers.
+                    error!(
+                        "Emergency fail_claimed also failed for job {} (claimed_execution {}): {:?}; preserving claimed row for retry/orphan-sweep",
+                        job_id, claimed_id, e
+                    );
+                    self.ctx.record_cleanup_retry(job_id, claimed_id);
                 }
 
                 // The job already executed. Decide CleanupPending vs ledger_remove
-                // on whether the claimed row STILL EXISTS, not on a fallback
-                // delete's row count.
+                // on whether the claimed row STILL EXISTS.
                 self.resolve_emergency_cleanup_ledger(
                     cleanup_db.as_ref(),
                     &table_config_orig,
@@ -2232,7 +2224,9 @@ impl Execution {
                 .await;
             } else {
                 // Could not even get a DB handle: the claimed row is still present
-                // and the job already ran. Mark CleanupPending to block requeue.
+                // and the job already ran. Mark CleanupPending to block requeue
+                // and queue a maintenance retry once the DB comes back.
+                self.ctx.record_cleanup_retry(job_id, claimed_id);
                 self.ctx
                     .ledger_set(self.claimed.id, crate::context::ClaimState::CleanupPending);
             }
@@ -2646,6 +2640,14 @@ impl Worker {
     pub(crate) async fn run_dispatch_reconcile_once_for_test(&self) {
         let ctx = self.ctx.clone();
         self.reconcile_dispatch_retry(&ctx).await;
+    }
+
+    /// Test-only: run exactly the emergency-cleanup reconcile the maintenance
+    /// tick runs (drain `cleanup_retries`, retry `fail_claimed`, drop ledger
+    /// entries for rows that succeed, re-stash any that still fail).
+    pub(crate) async fn run_cleanup_reconcile_once_for_test(&self) {
+        let ctx = self.ctx.clone();
+        self.reconcile_cleanup_retry(&ctx).await;
     }
 
     /// Test-only: load the persisted `claimed_executions` row by id and push it
@@ -4827,6 +4829,64 @@ impl Worker {
         }
     }
 
+    /// Retry failing already-executed claims whose `after_executed` AND
+    /// emergency `fail_claimed` both failed (e.g. `failed_executions` was
+    /// unwritable). Preserving the `claimed_executions` row instead of
+    /// deleting it keeps the job recoverable; this reconcile finishes
+    /// recording the failure and releasing batch/queue state as soon as the
+    /// database recovers, without waiting for the worker process to restart.
+    async fn reconcile_cleanup_retry(&self, ctx: &Arc<AppContext>) {
+        let pending = ctx.take_cleanup_retries();
+        if pending.is_empty() {
+            return;
+        }
+        let Ok(db) = ctx.get_db().await.inspect_err(|e| {
+            warn!(
+                "Failed to get DB for emergency cleanup reconcile ({} pending): {:?}",
+                pending.len(),
+                e
+            );
+        }) else {
+            for (job_id, claimed_id) in pending {
+                ctx.record_cleanup_retry(job_id, claimed_id);
+            }
+            return;
+        };
+        let count = pending.len();
+        debug!("Reconciling {} emergency-cleanup residual(s)", count);
+        let mut still_failed = 0usize;
+        for (job_id, claimed_id) in pending {
+            match Self::fail_claimed(
+                ctx,
+                db.as_ref(),
+                job_id,
+                claimed_id,
+                "Emergency cleanup: after_executed transaction failed after all retries",
+            )
+            .await
+            {
+                Ok((_, released)) => {
+                    crate::core::finish_released_batches(ctx, db.as_ref(), released).await;
+                    ctx.ledger_remove(claimed_id);
+                }
+                Err(e) => {
+                    warn!(
+                        "Emergency cleanup reconcile still failed for job {} (claimed_execution {}): {:?}; will retry next maintenance tick",
+                        job_id, claimed_id, e
+                    );
+                    ctx.record_cleanup_retry(job_id, claimed_id);
+                    still_failed += 1;
+                }
+            }
+        }
+        if still_failed > 0 {
+            warn!(
+                "{}/{} emergency-cleanup residual(s) still failed; will retry next maintenance tick",
+                still_failed, count
+            );
+        }
+    }
+
     /// Delete a claimed execution record without writing to failed_executions.
     /// Used when the job record itself is already gone (FK would prevent insert).
     async fn delete_claimed_by_id(ctx: &Arc<AppContext>, execution_id: i64) {
@@ -5591,6 +5651,9 @@ impl Worker {
                     // also failed. Left unhandled they stay claimed + Dispatched,
                     // counting against in-flight and blocking should_drain_exit.
                     self.reconcile_dispatch_retry(&ctx).await;
+                    // Retry recording failures for already-executed claims whose
+                    // emergency `fail_claimed` also failed.
+                    self.reconcile_cleanup_retry(&ctx).await;
                 }
                 // Periodic cleanup: clear finished jobs older than threshold (if enabled)
                 _ = cleanup_interval.tick(), if cleanup_enabled => {

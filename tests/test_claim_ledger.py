@@ -1124,3 +1124,96 @@ def test_stale_process_pruning_is_per_row_best_effort(db_url, test_prefix):
         session.close()
         engine.dispose()
         qc.close()
+
+
+class _AlwaysFailsJob(quebec.BaseClass):
+    def perform(self):
+        raise RuntimeError("boom")
+
+
+def test_emergency_cleanup_preserves_claimed_row_and_reconciles_after_db_recovery(
+    qc_with_sqlalchemy, db_assert
+):
+    """Emergency cleanup must NOT delete ``claimed_executions`` alone when
+    ``fail_claimed`` fails (e.g. ``failed_executions`` is unwritable).
+
+    Previously, a delete-only fallback removed the claimed row without writing
+    ``failed_executions``, setting ``jobs.finished_at``, or releasing
+    ``batch_executions`` — permanently losing the job and stalling its batch
+    even after the database recovered.
+
+    Now the claimed row is preserved with ``ClaimState::CleanupPending`` so
+    worker capacity and graceful shutdown are not blocked, and the maintenance
+    reconcile records the failure and finishes the batch once the DB recovers.
+    """
+    ctx = qc_with_sqlalchemy
+    qc = ctx["qc"]
+    session = ctx["session"]
+    prefix = ctx["prefix"]
+    db_url = ctx["db_url"]
+    if not db_url.startswith("sqlite"):
+        pytest.skip("SQLite trigger used to simulate unwritable failed_executions")
+
+    qc.register_job(_AlwaysFailsJob)
+    qc.register_worker_process()
+
+    batch = qc.batch()
+    with batch:
+        enqueued = _AlwaysFailsJob.perform_later(qc)
+
+    (execution,) = qc.drain_batch(1)
+    session.expire_all()
+    claimed_id = _claimed_id(session, prefix, enqueued.id)
+
+    # Block all inserts into failed_executions so both after_executed retries
+    # and emergency fail_claimed fail.
+    session.execute(
+        text(
+            f"CREATE TRIGGER block_failed_insert_{prefix} "
+            f"BEFORE INSERT ON {prefix}_failed_executions "
+            f"BEGIN "
+            f"  SELECT RAISE(ABORT, 'simulated failed_executions write failure'); "
+            f"END;"
+        )
+    )
+    session.commit()
+
+    with pytest.raises(Exception):
+        execution.perform()
+
+    session.expire_all()
+    # The claimed row MUST still be present (not dropped by a delete-only fallback),
+    # and the ledger MUST mark it CleanupPending (2).
+    assert db_assert.count_claimed_executions() == 1
+    assert db_assert.count_failed_executions() == 0
+    assert not db_assert.job_is_finished(enqueued.id)
+    assert (
+        session.execute(
+            text(f"SELECT COUNT(*) FROM {prefix}_batch_executions")
+        ).scalar()
+        == 1
+    )
+    assert qc._ledger_state(claimed_id) == 2
+
+    # Simulate DB recovery and run one maintenance reconcile tick.
+    session.execute(text(f"DROP TRIGGER block_failed_insert_{prefix}"))
+    session.commit()
+
+    qc._run_cleanup_reconcile_once()
+
+    session.expire_all()
+    assert db_assert.count_claimed_executions() == 0
+    assert db_assert.count_failed_executions() == 1
+    assert (
+        session.execute(
+            text(f"SELECT COUNT(*) FROM {prefix}_batch_executions")
+        ).scalar()
+        == 0
+    )
+    assert qc._ledger_state(claimed_id) is None
+
+    reloaded = qc.find_batch(batch.id)
+    assert reloaded is not None
+    assert reloaded.finished
+    assert reloaded.failed_jobs == 1
+    del execution
