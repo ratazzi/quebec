@@ -4455,22 +4455,52 @@ impl Worker {
             count, threshold
         );
 
-        // Per-row AND per-process best-effort. We deliberately trade the old
-        // single-transaction atomicity (fail-all-rows + prune as one unit) for
-        // best-effort cleanup backed by the orphan-sweep: each row's
-        // `fail_claimed_execution` runs in its OWN small transaction so a single
-        // row's failure (e.g. an experimental queue-slot release error) rolls
-        // back only that row, not its siblings or the process prune. The process
-        // row is pruned regardless of whether some rows failed — once the row is
-        // gone, `fail_orphaned_executions` (which matches claimed rows whose
-        // process row no longer exists) becomes the safety net that reclaims the
-        // leftovers. A failure pruning one process is logged and skipped so it
-        // does not block pruning the remaining stale processes.
+        // Per-row AND per-process best-effort. We acquire pruning ownership AND
+        // snapshot the process's claimed executions inside one short
+        // transaction (`DELETE ... WHERE id = ? AND last_heartbeat_at < ?` +
+        // `SELECT claimed_executions`) so that:
+        //   1. a worker whose heartbeat recovered since `find_prunable` is NOT
+        //      pruned and none of its claimed executions are touched;
+        //   2. concurrent pruners are serialized — only the caller whose delete
+        //      affects 1 row proceeds to fail the process's claimed executions;
+        //   3. a transient failure listing `claimed_executions` rolls back the
+        //      process delete so standalone workers (which only run
+        //      `fail_orphaned_executions` on startup) retry cleanly next tick;
+        //   4. after commit, `fail_claimed_for_pruned_process` fails each row
+        //      in its OWN small transaction so one bad row rolls back only
+        //      itself.
         let mut pruned = 0usize;
         for process in stale_processes {
             let process_id = process.id;
             let process_pid = process.pid;
             let process_hostname = process.hostname.clone();
+
+            let claimed = match crate::process::prune_process_and_list_claims(
+                db.as_ref(),
+                &table_config,
+                process_id,
+                Some(threshold),
+            )
+            .await
+            {
+                Ok(Some(claimed)) => claimed,
+                Ok(None) => {
+                    info!(
+                        "Skipped pruning process {} (pid={}, host={:?}): heartbeat recovered or already pruned",
+                        process_id, process_pid, process_hostname
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    warn!(
+                        "Failed to prune stale process {} (pid={}, host={:?}): {:?}; will retry next tick",
+                        process_id, process_pid, process_hostname, e
+                    );
+                    continue;
+                }
+            };
+            pruned += 1;
+
             let error_msg = serde_json::json!({
                 "exception_class": "ProcessPrunedError",
                 "message": format!(
@@ -4480,66 +4510,16 @@ impl Worker {
             })
             .to_string();
 
-            let claimed = match query_builder::claimed_executions::find_by_process_id(
+            crate::process::fail_claimed_for_pruned_process(
+                &self.ctx,
                 db.as_ref(),
-                &table_config,
-                process_id,
-            )
-            .await
-            {
-                Ok(claimed) => claimed,
-                Err(e) => {
-                    warn!(
-                        "Failed to list claimed jobs for stale process {} (pid={}, host={:?}): {:?}; skipping this process for now",
-                        process_id, process_pid, process_hostname, e
-                    );
-                    continue;
-                }
-            };
-
-            let mut failed = 0u64;
-            for execution in &claimed {
-                let job_id = execution.job_id;
-                let execution_id = execution.id;
-                let result =
-                    Self::fail_claimed(&self.ctx, db.as_ref(), job_id, execution_id, &error_msg)
-                        .await;
-
-                match result {
-                    Ok((true, released)) => {
-                        crate::core::finish_released_batches(&self.ctx, db.as_ref(), released)
-                            .await;
-                        failed += 1
-                    }
-                    Ok((false, _)) => {}
-                    Err(e) => warn!(
-                        "Failed to fail claimed execution {} (job {}) for stale process {}: {:?}; leaving it for the orphan-sweep",
-                        execution_id, job_id, process_id, e
-                    ),
-                }
-            }
-
-            // Prune the process row even if some rows failed: this hands the
-            // leftovers to the orphan-sweep.
-            if let Err(e) =
-                query_builder::processes::prune(db.as_ref(), &table_config, process_id).await
-            {
-                warn!(
-                    "Failed to prune stale process {} (pid={}, host={:?}): {:?}; will retry next tick",
-                    process_id, process_pid, process_hostname, e
-                );
-                continue;
-            }
-
-            pruned += 1;
-            warn!(
-                "Pruned stale process {} (pid={}, host={:?}), failed {} of {} claimed job(s)",
                 process_id,
                 process_pid,
-                process_hostname,
-                failed,
-                claimed.len()
-            );
+                process_hostname.as_deref(),
+                &claimed,
+                &error_msg,
+            )
+            .await;
         }
 
         Ok(pruned)

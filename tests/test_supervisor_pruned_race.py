@@ -16,6 +16,7 @@ test pins that invariant so a future refactor cannot reintroduce the scoping.
 
 from __future__ import annotations
 
+import pytest
 from sqlalchemy import text
 
 from .helpers import insert_returning_id
@@ -155,6 +156,194 @@ class TestSupervisorPrunedRace:
         assert orphaned == 1, "orphaned claim must be failed by the global sweep"
 
         session.expire_all()
+        assert (
+            session.execute(
+                text(
+                    f"SELECT COUNT(*) FROM {prefix}_failed_executions WHERE job_id = :id"
+                ),
+                {"id": job_id},
+            ).scalar()
+            == 1
+        )
+
+    def test_maintenance_skips_worker_whose_heartbeat_recovers_mid_sweep(
+        self, qc_with_sqlalchemy
+    ):
+        """Regression test: if Worker A and Worker B are both queried as stale
+        by ``supervisor_run_maintenance`` and Worker B refreshes its heartbeat
+        while Worker A is being pruned, Worker B must NOT be pruned and its
+        claimed execution must NOT be marked failed."""
+        qc = qc_with_sqlalchemy["qc"]
+        session = qc_with_sqlalchemy["session"]
+        prefix = qc_with_sqlalchemy["prefix"]
+        db_url = qc_with_sqlalchemy["db_url"]
+        if not db_url.startswith("sqlite"):
+            pytest.skip(
+                "SQLite trigger used to deterministically interleave heartbeat recovery"
+            )
+
+        proc_a = _insert_process(
+            session, prefix, kind="Worker", pid=44441, hostname="test-host"
+        )
+        proc_b = _insert_process(
+            session, prefix, kind="Worker", pid=44442, hostname="test-host"
+        )
+        session.execute(
+            text(
+                f"UPDATE {prefix}_processes "
+                f"SET last_heartbeat_at = '2000-01-01 00:00:00.000000' "
+                f"WHERE id IN (:a, :b)"
+            ),
+            {"a": proc_a, "b": proc_b},
+        )
+        session.commit()
+
+        job_a = _insert_claimed(session, prefix, proc_a)
+        job_b = _insert_claimed(session, prefix, proc_b)
+
+        # Fire right as Worker A is pruned so Worker B's heartbeat recovers
+        # after `find_prunable` already selected both rows.
+        session.execute(
+            text(
+                f"CREATE TRIGGER recover_b_heartbeat_{prefix} "
+                f"AFTER DELETE ON {prefix}_processes "
+                f"WHEN OLD.id = {proc_a} "
+                f"BEGIN "
+                f"  UPDATE {prefix}_processes "
+                f"  SET last_heartbeat_at = CURRENT_TIMESTAMP "
+                f"  WHERE id = {proc_b}; "
+                f"END;"
+            )
+        )
+        session.commit()
+
+        pruned, orphaned = qc.supervisor_run_maintenance(None)
+        assert (pruned, orphaned) == (1, 0), (
+            "only Worker A should be pruned; Worker B recovered its heartbeat mid-sweep"
+        )
+
+        session.expire_all()
+        # Worker A: pruned and its job moved to failed_executions.
+        assert (
+            session.execute(
+                text(f"SELECT COUNT(*) FROM {prefix}_processes WHERE id = :id"),
+                {"id": proc_a},
+            ).scalar()
+            == 0
+        )
+        assert (
+            session.execute(
+                text(
+                    f"SELECT COUNT(*) FROM {prefix}_claimed_executions WHERE job_id = :id"
+                ),
+                {"id": job_a},
+            ).scalar()
+            == 0
+        )
+        assert (
+            session.execute(
+                text(
+                    f"SELECT COUNT(*) FROM {prefix}_failed_executions WHERE job_id = :id"
+                ),
+                {"id": job_a},
+            ).scalar()
+            == 1
+        )
+
+        # Worker B: still alive and still owns its claimed execution.
+        assert (
+            session.execute(
+                text(f"SELECT COUNT(*) FROM {prefix}_processes WHERE id = :id"),
+                {"id": proc_b},
+            ).scalar()
+            == 1
+        )
+        assert (
+            session.execute(
+                text(
+                    f"SELECT COUNT(*) FROM {prefix}_claimed_executions WHERE job_id = :id"
+                ),
+                {"id": job_b},
+            ).scalar()
+            == 1
+        )
+        assert (
+            session.execute(
+                text(
+                    f"SELECT COUNT(*) FROM {prefix}_failed_executions WHERE job_id = :id"
+                ),
+                {"id": job_b},
+            ).scalar()
+            == 0
+        )
+
+    def test_maintenance_keeps_process_row_when_claim_lookup_fails(
+        self, qc_with_sqlalchemy
+    ):
+        """Regression test: the stale-process delete and the claim lookup run in
+        one short transaction, so a transient error while listing claimed
+        executions must roll back the delete and leave the process row for the
+        next maintenance tick instead of stranding its claims."""
+        qc = qc_with_sqlalchemy["qc"]
+        session = qc_with_sqlalchemy["session"]
+        prefix = qc_with_sqlalchemy["prefix"]
+        db_url = qc_with_sqlalchemy["db_url"]
+        if not db_url.startswith("sqlite"):
+            pytest.skip("renames a table to simulate a transient lookup error")
+
+        proc_id = _insert_process(
+            session, prefix, kind="Worker", pid=45551, hostname="test-host"
+        )
+        session.execute(
+            text(
+                f"UPDATE {prefix}_processes "
+                f"SET last_heartbeat_at = '2000-01-01 00:00:00.000000' "
+                f"WHERE id = :id"
+            ),
+            {"id": proc_id},
+        )
+        session.commit()
+        job_id = _insert_claimed(session, prefix, proc_id)
+
+        claimed = f"{prefix}_claimed_executions"
+        session.execute(text(f"ALTER TABLE {claimed} RENAME TO {claimed}_bak"))
+        session.commit()
+
+        # The orphan sweep at the end of maintenance also needs the table, so
+        # the call itself errors; what matters is the prune was rolled back.
+        with pytest.raises(RuntimeError):
+            qc.supervisor_run_maintenance(None)
+
+        session.expire_all()
+        assert (
+            session.execute(
+                text(f"SELECT COUNT(*) FROM {prefix}_processes WHERE id = :id"),
+                {"id": proc_id},
+            ).scalar()
+            == 1
+        ), "stale process row must remain after a transient claim-lookup error"
+
+        session.execute(text(f"ALTER TABLE {claimed}_bak RENAME TO {claimed}"))
+        session.commit()
+
+        pruned, orphaned = qc.supervisor_run_maintenance(None)
+        assert (pruned, orphaned) == (1, 0)
+
+        session.expire_all()
+        assert (
+            session.execute(
+                text(f"SELECT COUNT(*) FROM {prefix}_processes WHERE id = :id"),
+                {"id": proc_id},
+            ).scalar()
+            == 0
+        )
+        assert (
+            session.execute(
+                text(f"SELECT COUNT(*) FROM {claimed} WHERE job_id = :id"),
+                {"id": job_id},
+            ).scalar()
+            == 0
+        )
         assert (
             session.execute(
                 text(

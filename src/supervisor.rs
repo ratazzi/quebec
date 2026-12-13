@@ -10,7 +10,9 @@
 
 use crate::context::AppContext;
 use crate::error::Result;
-use crate::process::{ProcessInfo, ProcessTrait};
+use crate::process::{
+    fail_claimed_for_pruned_process, prune_process_and_list_claims, ProcessInfo, ProcessTrait,
+};
 use crate::query_builder;
 use crate::worker::Worker;
 use async_trait::async_trait;
@@ -128,21 +130,56 @@ impl Supervisor {
         }
         let mut pruned = 0usize;
         for p in stale {
+            // Atomically delete the process row (only if still stale) AND list
+            // its claimed executions in one short transaction:
+            //   1. If the worker refreshed its heartbeat (or another pruner
+            //      already deleted the row), `None` is returned and its claims
+            //      are never touched.
+            //   2. If listing `claimed_executions` fails transiently, the
+            //      transaction rolls back the process delete so the stale row
+            //      stays visible to the next maintenance tick.
+            let claimed = match prune_process_and_list_claims(
+                db.as_ref(),
+                &table_config,
+                p.id,
+                Some(threshold),
+            )
+            .await
+            {
+                Ok(Some(claimed)) => claimed,
+                Ok(None) => {
+                    info!(
+                        "Supervisor maintenance: skipped process {} (pid={}, host={:?}): heartbeat recovered or already pruned",
+                        p.id, p.pid, p.hostname
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    warn!(
+                        "Supervisor maintenance: failed to prune process {}: {}",
+                        p.id, e
+                    );
+                    continue;
+                }
+            };
+            pruned += 1;
+
             // Solid Queue's ProcessPrunedError: the row was reaped for a stale
             // heartbeat, not seen exiting, so say when it was last heard from.
             let reason = format!(
                 "Process was found dead and pruned (last heartbeat at: {})",
                 p.last_heartbeat_at
             );
-            match fail_claimed_by_process_id_inner(&self.ctx, db.as_ref(), p.id, Some(&reason))
-                .await
-            {
-                Ok((_, deleted)) => pruned += deleted as usize,
-                Err(e) => warn!(
-                    "Supervisor maintenance: failed to prune process {}: {}",
-                    p.id, e
-                ),
-            }
+            fail_claimed_for_pruned_process(
+                &self.ctx,
+                db.as_ref(),
+                p.id,
+                p.pid,
+                p.hostname.as_deref(),
+                &claimed,
+                &reason,
+            )
+            .await;
         }
 
         // Any claimed row whose process is already gone is orphaned; fail it so
@@ -218,57 +255,36 @@ async fn fail_claimed_by_process_id_inner(
         }
     };
 
+    // Unconditionally delete the process row and snapshot its claims in one
+    // short transaction: this path is called when the OS confirmed the child
+    // exited (so its heartbeat may still be recent), serializes against
+    // concurrent pruners, and rolls back if listing claims fails transiently.
+    let Some(claimed) = prune_process_and_list_claims(db, &table_config, process_id, None).await?
+    else {
+        warn!(
+            "Supervisor: process row {} already pruned, skipping claim cleanup",
+            process_id
+        );
+        return Ok((0, 0));
+    };
+
     let error_msg = reason.map_or_else(
         || crashed_message(process_id, process_pid, process_hostname.as_deref()),
         str::to_string,
     );
 
-    let claimed =
-        query_builder::claimed_executions::find_by_process_id(db, &table_config, process_id)
-            .await?;
-
-    // Per-row best-effort. We deliberately trade the old single-transaction
-    // atomicity (fail-all-rows + prune as one unit) for best-effort cleanup
-    // backed by the orphan-sweep: each row's `fail_claimed` runs in
-    // its OWN small transaction so a single row's failure (e.g. an experimental
-    // queue-slot release error) rolls back only that row, not its siblings or
-    // the process prune. The process row is pruned regardless of whether some
-    // rows failed — once the row is gone, `fail_orphaned_executions` (which
-    // matches claimed rows whose process row no longer exists) becomes the
-    // safety net that reclaims the leftovers.
-    let mut failed = 0u64;
-    for execution in &claimed {
-        let job_id = execution.job_id;
-        let execution_id = execution.id;
-        let result = Worker::fail_claimed(ctx, db, job_id, execution_id, &error_msg).await;
-
-        match result {
-            Ok((true, released)) => {
-                crate::core::finish_released_batches(ctx, db, released).await;
-                failed += 1
-            }
-            Ok((false, _)) => {}
-            Err(e) => warn!(
-                "Supervisor: failed to fail claimed execution {} (job {}) for process {}: {}; leaving it for the orphan-sweep",
-                execution_id, job_id, process_id, e
-            ),
-        }
-    }
-
-    // Prune the process row even if some rows failed: this hands the leftovers
-    // to the orphan-sweep.
-    let deleted = query_builder::processes::prune(db, &table_config, process_id).await?;
-
-    warn!(
-        "Supervisor reaped process {} (pid={}, host={:?}), failed {} of {} claimed job(s)",
+    let failed = fail_claimed_for_pruned_process(
+        ctx,
+        db,
         process_id,
         process_pid,
-        process_hostname,
-        failed,
-        claimed.len()
-    );
+        process_hostname.as_deref(),
+        &claimed,
+        &error_msg,
+    )
+    .await;
 
-    Ok((failed, deleted))
+    Ok((failed, 1))
 }
 
 #[async_trait]
