@@ -1660,14 +1660,22 @@ impl PyQuebec {
 
     /// Run exactly the emergency-cleanup reconcile the maintenance tick runs:
     /// retry `fail_claimed` for already-executed claims whose emergency
-    /// `fail_claimed` earlier failed. Test-only hook for regression tests.
-    fn _run_cleanup_reconcile_once(&self, py: Python<'_>) {
+    /// `fail_claimed` earlier failed, handling at most `max_items` of them.
+    /// Test-only hook for regression tests.
+    #[pyo3(signature = (max_items=None))]
+    fn _run_cleanup_reconcile_once(&self, py: Python<'_>, max_items: Option<usize>) {
         let worker = self.worker.clone();
         py.detach(|| {
             self.rt.block_on(async move {
-                worker.run_cleanup_reconcile_once_for_test().await;
+                worker.run_cleanup_reconcile_once_for_test(max_items).await;
             })
         })
+    }
+
+    /// Queue an already-executed claim for the emergency-cleanup reconcile, as
+    /// a failed emergency `fail_claimed` does. Test-only hook.
+    fn _record_cleanup_retry(&self, job_id: i64, claimed_id: i64) {
+        self.ctx.record_cleanup_retry(job_id, claimed_id);
     }
 
     /// Load the persisted `claimed_executions` row by id and push it into the
