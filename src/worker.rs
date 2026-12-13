@@ -2277,20 +2277,22 @@ impl Execution {
     }
 
     /// Resolve the worker-local ledger after the emergency-cleanup tail of
-    /// `after_executed`. The job has already executed; the fallback delete of
-    /// the claimed row was already attempted. Three outcomes from re-checking
-    /// whether the claimed row still exists:
+    /// `after_executed`. The job has already executed and the emergency
+    /// `fail_claimed` was already attempted; if it failed, the claim is queued
+    /// for the maintenance retry. Three outcomes from re-checking whether the
+    /// claimed row still exists:
     ///
     /// * `Ok(Some)` — row confirmed present: mark `CleanupPending` so the
-    ///   shutdown release does NOT requeue an already-executed job; the DB
-    ///   orphan-sweep reclaims the lingering row.
+    ///   shutdown release does NOT requeue an already-executed job; the
+    ///   maintenance retry or the DB orphan-sweep reclaims the lingering row.
     /// * `Ok(None)` — row confirmed gone: clear the ledger entry.
     /// * `Err` — verification could not be performed: do NOT mark
-    ///   `CleanupPending`. The fallback delete above may have already removed
-    ///   the row, and even if it didn't the orphan-sweep reclaims it straight
-    ///   from the DB (it never reads the ledger). Marking `CleanupPending` on
-    ///   an unverifiable result would risk a permanent zombie ledger entry that
-    ///   nothing can ever clear, so remove it and defer to the orphan-sweep.
+    ///   `CleanupPending`. The row is still there, but the maintenance retry
+    ///   reclaims it without reading the ledger, and so does the orphan-sweep
+    ///   once this process is gone; shutdown release only requeues rows the
+    ///   ledger marks `Dispatched`, so it is not run twice. Marking
+    ///   `CleanupPending` on an unverifiable result would risk a permanent
+    ///   zombie ledger entry that nothing can ever clear, so remove it.
     async fn resolve_emergency_cleanup_ledger<C>(
         &self,
         db: &C,
