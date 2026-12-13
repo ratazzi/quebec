@@ -4340,7 +4340,7 @@ impl Worker {
             let process_pid = process.pid;
             let process_hostname = process.hostname.clone();
 
-            let claimed = match crate::supervisor::prune_process_and_list_claims(
+            let claimed = match crate::process::prune_process_and_list_claims(
                 db.as_ref(),
                 &table_config,
                 process_id,

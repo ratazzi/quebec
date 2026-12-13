@@ -1,4 +1,5 @@
-use crate::context::AppContext;
+use crate::context::{AppContext, TableConfig};
+use crate::entities::quebec_claimed_executions;
 use crate::entities::quebec_processes;
 use crate::error::Result;
 use crate::query_builder;
@@ -429,6 +430,49 @@ pub trait ProcessTrait: Send + Sync {
 
         Ok(())
     }
+}
+
+/// Atomically delete `process_id` (optionally gated on `last_heartbeat_at <
+/// stale_before`) and load its claimed executions in a single short
+/// transaction. Returns `Ok(None)` if the row did not match (heartbeat
+/// recovered or already pruned). If loading claims fails transiently, the
+/// transaction rolls back the process delete so the next maintenance tick can
+/// retry cleanly instead of stranding claims on standalone workers.
+pub(crate) async fn prune_process_and_list_claims(
+    db: &DatabaseConnection,
+    table_config: &TableConfig,
+    process_id: i64,
+    stale_before: Option<chrono::NaiveDateTime>,
+) -> std::result::Result<Option<Vec<quebec_claimed_executions::Model>>, DbErr> {
+    let table_config = table_config.clone();
+    db.transaction::<_, Option<Vec<quebec_claimed_executions::Model>>, DbErr>(|txn| {
+        Box::pin(async move {
+            let deleted = match stale_before {
+                Some(threshold) => {
+                    query_builder::processes::prune_if_stale(
+                        txn,
+                        &table_config,
+                        process_id,
+                        threshold,
+                    )
+                    .await?
+                }
+                None => query_builder::processes::prune(txn, &table_config, process_id).await?,
+            };
+            if deleted == 0 {
+                return Ok(None);
+            }
+            let claimed = query_builder::claimed_executions::find_by_process_id(
+                txn,
+                &table_config,
+                process_id,
+            )
+            .await?;
+            Ok(Some(claimed))
+        })
+    })
+    .await
+    .map_err(crate::dispatcher::flatten_txn_err)
 }
 
 #[cfg(test)]
