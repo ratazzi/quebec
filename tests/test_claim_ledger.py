@@ -1178,7 +1178,7 @@ def test_emergency_cleanup_preserves_claimed_row_and_reconciles_after_db_recover
     )
     session.commit()
 
-    with pytest.raises(Exception):
+    with pytest.raises(RuntimeError):
         execution.perform()
 
     session.expire_all()
