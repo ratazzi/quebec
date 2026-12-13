@@ -780,6 +780,11 @@ impl Runnable {
                     "concurrency_key",
                     job.concurrency_key.as_deref().into_bound_py_any(py)?,
                 ),
+                ("batch_id", job.batch_id.into_bound_py_any(py)?),
+                (
+                    "callback_batch_id",
+                    callback_batch_id.into_bound_py_any(py)?,
+                ),
             ];
             let cls = instance.get_type();
             let inst_dict = instance

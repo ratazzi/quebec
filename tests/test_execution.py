@@ -512,3 +512,37 @@ def test_retried_attempt_sees_incremented_executions(qc_with_sqlalchemy) -> None
     qc.drain_one().perform()
 
     assert RetriedMetadataJob.seen == [(enqueued.active_job_id, 1)]
+
+
+class SlottedBatchIdJob(quebec.BaseClass):
+    __slots__ = ("batch_id",)
+    seen: list = []
+
+    def perform(self) -> None:
+        type(self).seen.append(self.batch_id)
+
+
+class ShadowedBatchIdJob(quebec.BaseClass):
+    batch_id = None
+    seen: list = []
+
+    def perform(self) -> None:
+        type(self).seen.append(self.batch_id)
+
+
+@pytest.mark.parametrize("job_class", [SlottedBatchIdJob, ShadowedBatchIdJob])
+def test_shadowed_batch_id_receives_persisted_batch(
+    qc_with_sqlalchemy, job_class
+) -> None:
+    """A subclass shadowing `batch_id` with a `__slots__` entry or a plain class
+    attribute still sees the job's batch id."""
+    qc = qc_with_sqlalchemy["qc"]
+    job_class.seen = []
+    qc.register_job(job_class)
+
+    batch = qc.batch()
+    with batch:
+        job_class.perform_later(qc)
+    qc.drain_one().perform()
+
+    assert job_class.seen == [batch.id]
