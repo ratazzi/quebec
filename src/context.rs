@@ -4,7 +4,7 @@ use croner::Cron;
 use english_to_cron::str_cron_syntax;
 use sea_orm::{ConnectOptions, Database, DatabaseConnection, DbErr};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -522,6 +522,49 @@ pub(crate) fn sanitize_queue_name(raw: &str) -> (String, bool) {
     (cleaned, changed)
 }
 
+/// FIFO queue with O(1) deduplication by `claimed_id` for already-executed
+/// claims whose emergency `fail_claimed` failed.
+#[derive(Debug, Default)]
+pub struct CleanupRetryQueue {
+    queue: VecDeque<(i64, i64)>,
+    queued_ids: HashSet<i64>,
+}
+
+impl CleanupRetryQueue {
+    pub fn push_back(&mut self, job_id: i64, claimed_id: i64) {
+        if self.queued_ids.insert(claimed_id) {
+            self.queue.push_back((job_id, claimed_id));
+        }
+    }
+
+    /// Re-insert unprocessed items at the front in their original order so
+    /// concurrent arrivals pushed to the back cannot starve them.
+    pub fn push_front_in_order(&mut self, items: Vec<(i64, i64)>) {
+        for (job_id, claimed_id) in items.into_iter().rev() {
+            if self.queued_ids.insert(claimed_id) {
+                self.queue.push_front((job_id, claimed_id));
+            }
+        }
+    }
+
+    /// Pop up to `limit` items from the front (or all items if `limit` is
+    /// `None`), leaving any remaining items in place at the front of the queue.
+    pub fn pop_front_up_to(&mut self, limit: Option<usize>) -> Vec<(i64, i64)> {
+        let take_n = match limit {
+            Some(max) => self.queue.len().min(max),
+            None => self.queue.len(),
+        };
+        let mut out = Vec::with_capacity(take_n);
+        for _ in 0..take_n {
+            if let Some((job_id, claimed_id)) = self.queue.pop_front() {
+                self.queued_ids.remove(&claimed_id);
+                out.push((job_id, claimed_id));
+            }
+        }
+        out
+    }
+}
+
 #[derive(Debug)]
 pub struct AppContext {
     pub cwd: std::path::PathBuf,
@@ -738,6 +781,12 @@ pub struct AppContext {
     /// Kept as (process id, the `created_at` stamp the claim wrote); none was
     /// handed to a thread, so they go back to ready once the database answers.
     pub lost_claims: Mutex<Vec<(i64, chrono::NaiveDateTime)>>,
+    /// Already-executed claims whose `after_executed` AND emergency
+    /// `fail_claimed` both failed (e.g. `failed_executions` was unwritable).
+    /// Kept as a FIFO `VecDeque` with O(1) dedup so maintenance ticks pop only
+    /// their per-tick slice from the front, leaving tail items ahead of new
+    /// concurrent arrivals.
+    pub cleanup_retries: Mutex<CleanupRetryQueue>,
     /// When each process row registered here last had a heartbeat written,
     /// keyed by its id; see `ProcessTrait::heartbeat`.
     pub persisted_heartbeats: Mutex<HashMap<i64, chrono::NaiveDateTime>>,
@@ -1064,6 +1113,37 @@ impl AppContext {
     /// Take every remembered lost claim, leaving none behind.
     pub fn take_lost_claims(&self) -> Vec<(i64, chrono::NaiveDateTime)> {
         std::mem::take(&mut *self.lost_claims.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    /// Remember an already-executed claim whose emergency `fail_claimed` failed
+    /// so the maintenance tick retries recording the failure once the DB recovers.
+    pub fn record_cleanup_retry(&self, job_id: i64, claimed_id: i64) {
+        self.cleanup_retries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(job_id, claimed_id);
+    }
+
+    /// Re-queue unprocessed cleanup retries at the front of the FIFO queue,
+    /// preserving their original relative order ahead of newer arrivals.
+    pub fn requeue_cleanup_retries_front(&self, items: Vec<(i64, i64)>) {
+        if items.is_empty() {
+            return;
+        }
+        self.cleanup_retries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_front_in_order(items);
+    }
+
+    /// Pop up to `limit` cleanup retries from the front of the queue (or all
+    /// when `limit` is `None`), leaving tail items in place ahead of concurrent
+    /// additions.
+    pub fn take_cleanup_retries_up_to(&self, limit: Option<usize>) -> Vec<(i64, i64)> {
+        self.cleanup_retries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop_front_up_to(limit)
     }
 
     /// Remove `id` from the claim ledger. Poison-recovering.
@@ -1521,6 +1601,7 @@ impl AppContext {
             proc_slot: None,
             claim_ledger: Arc::new(std::sync::Mutex::new(HashMap::new())),
             lost_claims: Mutex::new(Vec::new()),
+            cleanup_retries: Mutex::new(CleanupRetryQueue::default()),
             persisted_heartbeats: Mutex::new(HashMap::new()),
             last_claim_stamp_us: AtomicI64::new(0),
             worker_memory_recycle_requested: AtomicBool::new(false),
@@ -1748,6 +1829,7 @@ impl AppContext {
             // parent (whose claims belong to a different process record).
             claim_ledger: Arc::new(std::sync::Mutex::new(HashMap::new())),
             lost_claims: Mutex::new(Vec::new()),
+            cleanup_retries: Mutex::new(CleanupRetryQueue::default()),
             persisted_heartbeats: Mutex::new(HashMap::new()),
             last_claim_stamp_us: AtomicI64::new(0),
             worker_memory_recycle_requested: AtomicBool::new(false),

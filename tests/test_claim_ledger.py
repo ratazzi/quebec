@@ -1124,3 +1124,196 @@ def test_stale_process_pruning_is_per_row_best_effort(db_url, test_prefix):
         session.close()
         engine.dispose()
         qc.close()
+
+
+class _AlwaysFailsJob(quebec.BaseClass):
+    def perform(self):
+        raise RuntimeError("boom")
+
+
+def test_emergency_cleanup_preserves_claimed_row_and_reconciles_after_db_recovery(
+    qc_with_sqlalchemy, db_assert
+):
+    """Emergency cleanup must NOT delete ``claimed_executions`` alone when
+    ``fail_claimed`` fails (e.g. ``failed_executions`` is unwritable).
+
+    Previously, a delete-only fallback removed the claimed row without writing
+    ``failed_executions``, setting ``jobs.finished_at``, or releasing
+    ``batch_executions`` — permanently losing the job and stalling its batch
+    even after the database recovered.
+
+    Now the claimed row is preserved with ``ClaimState::CleanupPending`` so
+    worker capacity and graceful shutdown are not blocked, and the maintenance
+    reconcile records the failure and finishes the batch once the DB recovers.
+    """
+    ctx = qc_with_sqlalchemy
+    qc = ctx["qc"]
+    session = ctx["session"]
+    prefix = ctx["prefix"]
+    db_url = ctx["db_url"]
+    if not db_url.startswith("sqlite"):
+        pytest.skip("SQLite trigger used to simulate unwritable failed_executions")
+
+    qc.register_job(_AlwaysFailsJob)
+    qc.register_worker_process()
+
+    batch = qc.batch()
+    with batch:
+        enqueued = _AlwaysFailsJob.perform_later(qc)
+
+    (execution,) = qc.drain_batch(1)
+    session.expire_all()
+    claimed_id = _claimed_id(session, prefix, enqueued.id)
+
+    # Block all inserts into failed_executions so both after_executed retries
+    # and emergency fail_claimed fail.
+    session.execute(
+        text(
+            f"CREATE TRIGGER block_failed_insert_{prefix} "
+            f"BEFORE INSERT ON {prefix}_failed_executions "
+            f"BEGIN "
+            f"  SELECT RAISE(ABORT, 'simulated failed_executions write failure'); "
+            f"END;"
+        )
+    )
+    session.commit()
+
+    with pytest.raises(RuntimeError):
+        execution.perform()
+
+    session.expire_all()
+    # The claimed row MUST still be present (not dropped by a delete-only fallback),
+    # and the ledger MUST mark it CleanupPending (2).
+    assert db_assert.count_claimed_executions() == 1
+    assert db_assert.count_failed_executions() == 0
+    assert not db_assert.job_is_finished(enqueued.id)
+    assert (
+        session.execute(
+            text(f"SELECT COUNT(*) FROM {prefix}_batch_executions")
+        ).scalar()
+        == 1
+    )
+    assert qc._ledger_state(claimed_id) == 2
+
+    # Simulate DB recovery and run one maintenance reconcile tick.
+    session.execute(text(f"DROP TRIGGER block_failed_insert_{prefix}"))
+    session.commit()
+
+    qc._run_cleanup_reconcile_once()
+
+    session.expire_all()
+    assert db_assert.count_claimed_executions() == 0
+    assert db_assert.count_failed_executions() == 1
+    assert (
+        session.execute(
+            text(f"SELECT COUNT(*) FROM {prefix}_batch_executions")
+        ).scalar()
+        == 0
+    )
+    assert qc._ledger_state(claimed_id) is None
+
+    reloaded = qc.find_batch(batch.id)
+    assert reloaded is not None
+    assert reloaded.finished
+    assert reloaded.failed_jobs == 1
+    del execution
+
+
+def _seed_cleanup_retry(qc, session, prefix: str, process_id: int) -> tuple[int, int]:
+    """Seed a CleanupPending claim queued for the emergency-cleanup reconcile,
+    as a failed emergency ``fail_claimed`` leaves it. Returns (job_id, claimed_id)."""
+    claimed_id = _seed_claimed(session, prefix, process_id)
+    job_id = session.execute(
+        text(f"SELECT job_id FROM {prefix}_claimed_executions WHERE id = :id"),
+        {"id": claimed_id},
+    ).scalar()
+    qc._set_ledger_state(claimed_id, 2)
+    qc._record_cleanup_retry(job_id, claimed_id)
+    return job_id, claimed_id
+
+
+def _job_has_claim(session, prefix: str, job_id: int) -> bool:
+    return bool(
+        session.execute(
+            text(
+                f"SELECT COUNT(*) FROM {prefix}_claimed_executions WHERE job_id = :id"
+            ),
+            {"id": job_id},
+        ).scalar()
+    )
+
+
+def _job_has_failure(session, prefix: str, job_id: int) -> bool:
+    return bool(
+        session.execute(
+            text(f"SELECT COUNT(*) FROM {prefix}_failed_executions WHERE job_id = :id"),
+            {"id": job_id},
+        ).scalar()
+    )
+
+
+def test_cleanup_reconcile_respects_max_items_per_tick(qc_with_sqlalchemy):
+    """A bounded reconcile tick handles at most ``max_items`` residuals and
+    leaves the rest queued for the next tick."""
+    ctx = qc_with_sqlalchemy
+    qc = ctx["qc"]
+    session = ctx["session"]
+    prefix = ctx["prefix"]
+
+    process_id = qc.register_worker_process()
+    job1, _ = _seed_cleanup_retry(qc, session, prefix, process_id)
+    job2, _ = _seed_cleanup_retry(qc, session, prefix, process_id)
+
+    qc._run_cleanup_reconcile_once(max_items=1)
+    session.expire_all()
+    assert _job_has_failure(session, prefix, job1)
+    assert _job_has_claim(session, prefix, job2)
+
+    qc._run_cleanup_reconcile_once(max_items=1)
+    session.expire_all()
+    assert _job_has_failure(session, prefix, job2)
+    assert not _job_has_claim(session, prefix, job2)
+
+
+def test_cleanup_reconcile_rotates_failures_behind_healthy_items(
+    qc_with_sqlalchemy,
+):
+    """A residual that keeps failing goes behind the others, so it cannot
+    starve a healthy residual queued after it."""
+    ctx = qc_with_sqlalchemy
+    qc = ctx["qc"]
+    session = ctx["session"]
+    prefix = ctx["prefix"]
+    if not ctx["db_url"].startswith("sqlite"):
+        pytest.skip("SQLite trigger used to make one residual fail permanently")
+
+    process_id = qc.register_worker_process()
+    bad_job, _ = _seed_cleanup_retry(qc, session, prefix, process_id)
+    good_job, _ = _seed_cleanup_retry(qc, session, prefix, process_id)
+
+    session.execute(
+        text(
+            f"CREATE TRIGGER fail_bad_job_{prefix} "
+            f"BEFORE INSERT ON {prefix}_failed_executions "
+            f"WHEN NEW.job_id = {bad_job} "
+            f"BEGIN "
+            f"  SELECT RAISE(ABORT, 'persistent error for bad_job'); "
+            f"END;"
+        )
+    )
+    session.commit()
+
+    # Tick 1 tries the failing head and rotates it behind the healthy item.
+    qc._run_cleanup_reconcile_once(max_items=1)
+    session.expire_all()
+    assert _job_has_claim(session, prefix, bad_job)
+    assert _job_has_claim(session, prefix, good_job)
+
+    # Tick 2 must reach the healthy item.
+    qc._run_cleanup_reconcile_once(max_items=1)
+    session.expire_all()
+    assert _job_has_failure(session, prefix, good_job), (
+        "healthy item must not be starved by a permanently failing head item"
+    )
+    assert not _job_has_claim(session, prefix, good_job)
+    assert _job_has_claim(session, prefix, bad_job)

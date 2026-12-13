@@ -2333,30 +2333,22 @@ impl Execution {
                         .await;
                 }
                 if let Err(e) = fail_result {
-                    // Fallback: at minimum delete the claimed record to unblock the worker.
-                    // The transactional attempt rolled back; a delete-only
-                    // fallback still lets the worker drain if recovery fails.
-                    warn!(
-                    "fail_claimed_execution also failed for job {}: {:?}, falling back to delete claimed only",
-                    job_id, e
-                );
-                    if let Err(e2) = query_builder::claimed_executions::delete_by_id(
-                        cleanup_db.as_ref(),
-                        &table_config_orig,
-                        claimed_id,
-                    )
-                    .await
-                    {
-                        error!(
-                            "Emergency cleanup also failed for claimed_execution {}: {:?}",
-                            claimed_id, e2
-                        );
-                    }
+                    // Do NOT fall back to deleting `claimed_executions` alone:
+                    // doing so would drop the job's only recovery anchor,
+                    // leaving an unfinished job with no execution rows (and
+                    // any `batch_executions` row permanently stalled). Keep
+                    // the claimed row so either the worker's maintenance
+                    // retry or the DB orphan-sweep can record the failure and
+                    // release batch/queue state once the database recovers.
+                    error!(
+                        "Emergency fail_claimed also failed for job {} (claimed_execution {}): {:?}; preserving claimed row for retry/orphan-sweep",
+                        job_id, claimed_id, e
+                    );
+                    self.ctx.record_cleanup_retry(job_id, claimed_id);
                 }
 
                 // The job already executed. Decide CleanupPending vs ledger_remove
-                // on whether the claimed row STILL EXISTS, not on a fallback
-                // delete's row count.
+                // on whether the claimed row STILL EXISTS.
                 self.resolve_emergency_cleanup_ledger(
                     cleanup_db.as_ref(),
                     &table_config_orig,
@@ -2366,7 +2358,9 @@ impl Execution {
                 .await;
             } else {
                 // Could not even get a DB handle: the claimed row is still present
-                // and the job already ran. Mark CleanupPending to block requeue.
+                // and the job already ran. Mark CleanupPending to block requeue
+                // and queue a maintenance retry once the DB comes back.
+                self.ctx.record_cleanup_retry(job_id, claimed_id);
                 self.ctx
                     .ledger_set(self.claimed.id, crate::context::ClaimState::CleanupPending);
             }
@@ -2417,20 +2411,22 @@ impl Execution {
     }
 
     /// Resolve the worker-local ledger after the emergency-cleanup tail of
-    /// `after_executed`. The job has already executed; the fallback delete of
-    /// the claimed row was already attempted. Three outcomes from re-checking
-    /// whether the claimed row still exists:
+    /// `after_executed`. The job has already executed and the emergency
+    /// `fail_claimed` was already attempted; if it failed, the claim is queued
+    /// for the maintenance retry. Three outcomes from re-checking whether the
+    /// claimed row still exists:
     ///
     /// * `Ok(Some)` — row confirmed present: mark `CleanupPending` so the
-    ///   shutdown release does NOT requeue an already-executed job; the DB
-    ///   orphan-sweep reclaims the lingering row.
+    ///   shutdown release does NOT requeue an already-executed job; the
+    ///   maintenance retry or the DB orphan-sweep reclaims the lingering row.
     /// * `Ok(None)` — row confirmed gone: clear the ledger entry.
     /// * `Err` — verification could not be performed: do NOT mark
-    ///   `CleanupPending`. The fallback delete above may have already removed
-    ///   the row, and even if it didn't the orphan-sweep reclaims it straight
-    ///   from the DB (it never reads the ledger). Marking `CleanupPending` on
-    ///   an unverifiable result would risk a permanent zombie ledger entry that
-    ///   nothing can ever clear, so remove it and defer to the orphan-sweep.
+    ///   `CleanupPending`. The row is still there, but the maintenance retry
+    ///   reclaims it without reading the ledger, and so does the orphan-sweep
+    ///   once this process is gone; shutdown release only requeues rows the
+    ///   ledger marks `Dispatched`, so it is not run twice. Marking
+    ///   `CleanupPending` on an unverifiable result would risk a permanent
+    ///   zombie ledger entry that nothing can ever clear, so remove it.
     async fn resolve_emergency_cleanup_ledger<C>(
         &self,
         db: &C,
@@ -2780,6 +2776,14 @@ impl Worker {
     pub(crate) async fn run_dispatch_reconcile_once_for_test(&self) {
         let ctx = self.ctx.clone();
         self.reconcile_dispatch_retry(&ctx).await;
+    }
+
+    /// Test-only: run exactly the emergency-cleanup reconcile the maintenance
+    /// tick runs (drain `cleanup_retries`, retry `fail_claimed`, drop ledger
+    /// entries for rows that succeed, re-stash any that still fail).
+    pub(crate) async fn run_cleanup_reconcile_once_for_test(&self, max_items: Option<usize>) {
+        let ctx = self.ctx.clone();
+        self.reconcile_cleanup_retry(&ctx, max_items, None).await;
     }
 
     /// Test-only: load the persisted `claimed_executions` row by id and push it
@@ -4941,6 +4945,137 @@ impl Worker {
         }
     }
 
+    /// Maximum emergency-cleanup retries processed per periodic maintenance
+    /// tick so a large backlog cannot starve the main loop's heartbeat timer.
+    const CLEANUP_RETRY_MAX_PER_TICK: usize = 50;
+
+    /// Retry failing already-executed claims whose `after_executed` AND
+    /// emergency `fail_claimed` both failed (e.g. `failed_executions` was
+    /// unwritable). Preserving the `claimed_executions` row instead of
+    /// deleting it keeps the job recoverable; this reconcile finishes
+    /// recording the failure and releasing batch/queue state as soon as the
+    /// database recovers, without waiting for the worker process to restart.
+    ///
+    /// Both `max_items` and `time_budget` bound how much work a single call
+    /// performs, checked strictly **between** items — never by cancelling an
+    /// in-flight `fail_claimed()` future mid-way (which could drop post-commit
+    /// semaphore release or `finish_released_batches` after the transaction
+    /// already committed). Unprocessed items are re-queued ahead of items that
+    /// failed in this tick (round-robin FIFO) so persistent failures at the
+    /// head of the queue cannot starve healthy items behind them.
+    async fn reconcile_cleanup_retry(
+        &self,
+        ctx: &Arc<AppContext>,
+        max_items: Option<usize>,
+        time_budget: Option<std::time::Duration>,
+    ) {
+        let pending = ctx.take_cleanup_retries_up_to(max_items);
+        if pending.is_empty() {
+            return;
+        }
+
+        let deadline = time_budget.map(|b| tokio::time::Instant::now() + b);
+        let db = match deadline {
+            Some(dl) => {
+                let remaining = dl.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(remaining, ctx.get_db()).await {
+                    Ok(Ok(db)) => Some(db),
+                    Ok(Err(e)) => {
+                        warn!(
+                            "Failed to get DB for emergency cleanup reconcile ({} pending): {:?}",
+                            pending.len(),
+                            e
+                        );
+                        None
+                    }
+                    Err(_) => {
+                        warn!(
+                            "Timed out acquiring DB for emergency cleanup reconcile ({} pending)",
+                            pending.len()
+                        );
+                        None
+                    }
+                }
+            }
+            None => ctx
+                .get_db()
+                .await
+                .inspect_err(|e| {
+                    warn!(
+                        "Failed to get DB for emergency cleanup reconcile ({} pending): {:?}",
+                        pending.len(),
+                        e
+                    );
+                })
+                .ok(),
+        };
+        let Some(db) = db else {
+            ctx.requeue_cleanup_retries_front(pending);
+            return;
+        };
+
+        let count = pending.len();
+        debug!("Reconciling {} emergency-cleanup residual(s)", count);
+        let mut failed_this_tick = Vec::new();
+        let mut remaining_in_batch = Vec::new();
+        let mut iter = pending.into_iter();
+        while let Some((job_id, claimed_id)) = iter.next() {
+            // Check the time budget BEFORE starting the next item; never cancel
+            // an already-started `fail_claimed` whose transaction may already
+            // have committed and still needs `unblock_after_commit` +
+            // `finish_released_batches`.
+            if let Some(dl) = deadline {
+                if tokio::time::Instant::now() >= dl {
+                    remaining_in_batch.push((job_id, claimed_id));
+                    remaining_in_batch.extend(iter);
+                    warn!(
+                        "Emergency cleanup reconcile reached time budget; deferring {} residual(s)",
+                        remaining_in_batch.len()
+                    );
+                    break;
+                }
+            }
+
+            match Self::fail_claimed(
+                ctx,
+                db.as_ref(),
+                job_id,
+                claimed_id,
+                "Emergency cleanup: after_executed transaction failed after all retries",
+            )
+            .await
+            {
+                Ok((_, released)) => {
+                    crate::core::finish_released_batches(ctx, db.as_ref(), released).await;
+                    ctx.ledger_remove(claimed_id);
+                }
+                Err(e) => {
+                    warn!(
+                        "Emergency cleanup reconcile still failed for job {} (claimed_execution {}): {:?}; will retry next maintenance tick",
+                        job_id, claimed_id, e
+                    );
+                    failed_this_tick.push((job_id, claimed_id));
+                }
+            }
+        }
+
+        // Unprocessed items (stopped by time budget) go back to the FRONT so
+        // they stay ahead of concurrent arrivals; items that failed this tick
+        // rotate to the BACK (round-robin FIFO, no starvation).
+        ctx.requeue_cleanup_retries_front(remaining_in_batch);
+        for (job_id, claimed_id) in &failed_this_tick {
+            ctx.record_cleanup_retry(*job_id, *claimed_id);
+        }
+
+        if !failed_this_tick.is_empty() {
+            warn!(
+                "{}/{} emergency-cleanup residual(s) still failed; will retry next maintenance tick",
+                failed_this_tick.len(),
+                count
+            );
+        }
+    }
+
     /// Delete a claimed execution record without writing to failed_executions.
     /// Used when the job record itself is already gone (FK would prevent insert).
     async fn delete_claimed_by_id(ctx: &Arc<AppContext>, execution_id: i64) {
@@ -5484,6 +5619,8 @@ impl Worker {
         // a local invariant of the helper so neither caller can race the
         // release_all_claimed_executions snapshot below.
         self.ctx.graceful_shutdown.cancel();
+        // The outer graceful_shutdown force-quits once this budget is spent.
+        let shutdown_deadline = tokio::time::Instant::now() + self.ctx.effective_shutdown_timeout();
 
         // Call worker stop handlers before exiting.
         Python::attach(|py| {
@@ -5554,6 +5691,17 @@ impl Worker {
         if let Err(e) = self.release_all_claimed_executions(process.id).await {
             warn!("Failed to release claimed executions on shutdown: {}", e);
         }
+        // Best-effort bounded flush of any CleanupPending residuals before
+        // `on_stop` removes our process record so recovered DB writes record
+        // their failures right away rather than stranding orphaned claims on
+        // standalone workers until restart. Take at most half of what is left
+        // of the shutdown budget (capped at 2s) so `on_stop` still runs before
+        // the outer timeout fires.
+        let shutdown_reconcile_budget =
+            (shutdown_deadline.saturating_duration_since(tokio::time::Instant::now()) / 2)
+                .min(std::time::Duration::from_secs(2));
+        self.reconcile_cleanup_retry(&self.ctx, None, Some(shutdown_reconcile_budget))
+            .await;
 
         let stop_db = self.ctx.get_db().await?;
         self.on_stop(&stop_db, process).await?;
@@ -5705,6 +5853,18 @@ impl Worker {
                     // also failed. Left unhandled they stay claimed + Dispatched,
                     // counting against in-flight and blocking should_drain_exit.
                     self.reconcile_dispatch_retry(&ctx).await;
+                    // Retry recording failures for already-executed claims whose
+                    // emergency `fail_claimed` also failed, bounded per tick so
+                    // a backlog cannot starve the main loop's heartbeat timer.
+                    let cleanup_budget = (self.ctx.process_heartbeat_interval / 2)
+                        .max(std::time::Duration::from_secs(1))
+                        .min(std::time::Duration::from_secs(5));
+                    self.reconcile_cleanup_retry(
+                        &ctx,
+                        Some(Self::CLEANUP_RETRY_MAX_PER_TICK),
+                        Some(cleanup_budget),
+                    )
+                    .await;
                 }
                 // Periodic cleanup: clear finished jobs older than threshold (if enabled)
                 _ = cleanup_interval.tick(), if cleanup_enabled => {
