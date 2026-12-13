@@ -2647,7 +2647,7 @@ impl Worker {
     /// entries for rows that succeed, re-stash any that still fail).
     pub(crate) async fn run_cleanup_reconcile_once_for_test(&self) {
         let ctx = self.ctx.clone();
-        self.reconcile_cleanup_retry(&ctx).await;
+        self.reconcile_cleanup_retry(&ctx, None, None).await;
     }
 
     /// Test-only: load the persisted `claimed_executions` row by id and push it
@@ -4829,33 +4829,97 @@ impl Worker {
         }
     }
 
+    /// Maximum emergency-cleanup retries processed per periodic maintenance
+    /// tick so a large backlog cannot starve the main loop's heartbeat timer.
+    const CLEANUP_RETRY_MAX_PER_TICK: usize = 50;
+
     /// Retry failing already-executed claims whose `after_executed` AND
     /// emergency `fail_claimed` both failed (e.g. `failed_executions` was
     /// unwritable). Preserving the `claimed_executions` row instead of
     /// deleting it keeps the job recoverable; this reconcile finishes
     /// recording the failure and releasing batch/queue state as soon as the
     /// database recovers, without waiting for the worker process to restart.
-    async fn reconcile_cleanup_retry(&self, ctx: &Arc<AppContext>) {
-        let pending = ctx.take_cleanup_retries();
+    ///
+    /// Both `max_items` and `time_budget` bound how much work a single call
+    /// performs, checked strictly **between** items — never by cancelling an
+    /// in-flight `fail_claimed()` future mid-way (which could drop post-commit
+    /// semaphore release or `finish_released_batches` after the transaction
+    /// already committed). Unprocessed items are re-queued ahead of items that
+    /// failed in this tick (round-robin FIFO) so persistent failures at the
+    /// head of the queue cannot starve healthy items behind them.
+    async fn reconcile_cleanup_retry(
+        &self,
+        ctx: &Arc<AppContext>,
+        max_items: Option<usize>,
+        time_budget: Option<std::time::Duration>,
+    ) {
+        let pending = ctx.take_cleanup_retries_up_to(max_items);
         if pending.is_empty() {
             return;
         }
-        let Ok(db) = ctx.get_db().await.inspect_err(|e| {
-            warn!(
-                "Failed to get DB for emergency cleanup reconcile ({} pending): {:?}",
-                pending.len(),
-                e
-            );
-        }) else {
-            for (job_id, claimed_id) in pending {
-                ctx.record_cleanup_retry(job_id, claimed_id);
+
+        let deadline = time_budget.map(|b| tokio::time::Instant::now() + b);
+        let db = match deadline {
+            Some(dl) => {
+                let remaining = dl.saturating_duration_since(tokio::time::Instant::now());
+                match tokio::time::timeout(remaining, ctx.get_db()).await {
+                    Ok(Ok(db)) => Some(db),
+                    Ok(Err(e)) => {
+                        warn!(
+                            "Failed to get DB for emergency cleanup reconcile ({} pending): {:?}",
+                            pending.len(),
+                            e
+                        );
+                        None
+                    }
+                    Err(_) => {
+                        warn!(
+                            "Timed out acquiring DB for emergency cleanup reconcile ({} pending)",
+                            pending.len()
+                        );
+                        None
+                    }
+                }
             }
+            None => ctx
+                .get_db()
+                .await
+                .inspect_err(|e| {
+                    warn!(
+                        "Failed to get DB for emergency cleanup reconcile ({} pending): {:?}",
+                        pending.len(),
+                        e
+                    );
+                })
+                .ok(),
+        };
+        let Some(db) = db else {
+            ctx.requeue_cleanup_retries_front(pending);
             return;
         };
+
         let count = pending.len();
         debug!("Reconciling {} emergency-cleanup residual(s)", count);
-        let mut still_failed = 0usize;
-        for (job_id, claimed_id) in pending {
+        let mut failed_this_tick = Vec::new();
+        let mut remaining_in_batch = Vec::new();
+        let mut iter = pending.into_iter();
+        while let Some((job_id, claimed_id)) = iter.next() {
+            // Check the time budget BEFORE starting the next item; never cancel
+            // an already-started `fail_claimed` whose transaction may already
+            // have committed and still needs `unblock_after_commit` +
+            // `finish_released_batches`.
+            if let Some(dl) = deadline {
+                if tokio::time::Instant::now() >= dl {
+                    remaining_in_batch.push((job_id, claimed_id));
+                    remaining_in_batch.extend(iter);
+                    warn!(
+                        "Emergency cleanup reconcile reached time budget; deferring {} residual(s)",
+                        remaining_in_batch.len()
+                    );
+                    break;
+                }
+            }
+
             match Self::fail_claimed(
                 ctx,
                 db.as_ref(),
@@ -4874,15 +4938,24 @@ impl Worker {
                         "Emergency cleanup reconcile still failed for job {} (claimed_execution {}): {:?}; will retry next maintenance tick",
                         job_id, claimed_id, e
                     );
-                    ctx.record_cleanup_retry(job_id, claimed_id);
-                    still_failed += 1;
+                    failed_this_tick.push((job_id, claimed_id));
                 }
             }
         }
-        if still_failed > 0 {
+
+        // Unprocessed items (stopped by time budget) go back to the FRONT so
+        // they stay ahead of concurrent arrivals; items that failed this tick
+        // rotate to the BACK (round-robin FIFO, no starvation).
+        ctx.requeue_cleanup_retries_front(remaining_in_batch);
+        for (job_id, claimed_id) in &failed_this_tick {
+            ctx.record_cleanup_retry(*job_id, *claimed_id);
+        }
+
+        if !failed_this_tick.is_empty() {
             warn!(
                 "{}/{} emergency-cleanup residual(s) still failed; will retry next maintenance tick",
-                still_failed, count
+                failed_this_tick.len(),
+                count
             );
         }
     }
@@ -5500,6 +5573,13 @@ impl Worker {
         if let Err(e) = self.release_all_claimed_executions(process.id).await {
             warn!("Failed to release claimed executions on shutdown: {}", e);
         }
+        // Best-effort bounded flush of any CleanupPending residuals before
+        // `on_stop` removes our process record so recovered DB writes record
+        // their failures right away rather than stranding orphaned claims on
+        // standalone workers until restart.
+        let shutdown_reconcile_budget = std::time::Duration::from_secs(2);
+        self.reconcile_cleanup_retry(&self.ctx, None, Some(shutdown_reconcile_budget))
+            .await;
 
         let stop_db = self.ctx.get_db().await?;
         self.on_stop(&stop_db, process).await?;
@@ -5652,8 +5732,17 @@ impl Worker {
                     // counting against in-flight and blocking should_drain_exit.
                     self.reconcile_dispatch_retry(&ctx).await;
                     // Retry recording failures for already-executed claims whose
-                    // emergency `fail_claimed` also failed.
-                    self.reconcile_cleanup_retry(&ctx).await;
+                    // emergency `fail_claimed` also failed, bounded per tick so
+                    // a backlog cannot starve the main loop's heartbeat timer.
+                    let cleanup_budget = (self.ctx.process_heartbeat_interval / 2)
+                        .max(std::time::Duration::from_secs(1))
+                        .min(std::time::Duration::from_secs(5));
+                    self.reconcile_cleanup_retry(
+                        &ctx,
+                        Some(Self::CLEANUP_RETRY_MAX_PER_TICK),
+                        Some(cleanup_budget),
+                    )
+                    .await;
                 }
                 // Periodic cleanup: clear finished jobs older than threshold (if enabled)
                 _ = cleanup_interval.tick(), if cleanup_enabled => {
@@ -6460,5 +6549,356 @@ mod release_concurrency_slot_tests {
         // semaphore). The caller releases the next blocked job afterwards.
         let log = format!("{:?}", db.into_transaction_log());
         assert!(!log.contains("blocked_executions"), "{log}");
+    }
+}
+
+#[cfg(test)]
+mod cleanup_retry_reconcile_tests {
+    use super::*;
+    use sea_orm::{ConnectOptions, Database};
+
+    async fn setup_worker() -> (Arc<AppContext>, Arc<DatabaseConnection>, Worker) {
+        Python::initialize();
+        let mut opt = ConnectOptions::new("sqlite::memory:");
+        opt.max_connections(1);
+        let db = Arc::new(Database::connect(opt.clone()).await.unwrap());
+        let ctx = Arc::new(AppContext::new(
+            crate::database_url::DatabaseUrl::parse("sqlite::memory:").unwrap(),
+            Some(db.clone()),
+            opt,
+            None,
+        ));
+        crate::schema_builder::setup_database(db.as_ref(), &ctx.table_config)
+            .await
+            .unwrap();
+        let worker = Worker::new(ctx.clone());
+        (ctx, db, worker)
+    }
+
+    async fn seed_claimed(
+        db: &DatabaseConnection,
+        tc: &TableConfig,
+        proc_id: i64,
+        tag: &str,
+    ) -> (i64, i64) {
+        let job_id = query_builder::jobs::insert(
+            db,
+            tc,
+            "default",
+            "TestJob",
+            Some("[]"),
+            0,
+            Some(tag),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let now = chrono::Utc::now().naive_utc();
+        let claimed_id =
+            query_builder::claimed_executions::insert(db, tc, job_id, Some(proc_id), now)
+                .await
+                .unwrap();
+        (job_id, claimed_id)
+    }
+
+    #[tokio::test]
+    async fn shutdown_worker_process_flushes_cleanup_retries_before_deregister() {
+        let (ctx, db, worker) = setup_worker().await;
+        let tc = &ctx.table_config;
+
+        let process = worker.on_start(db.as_ref()).await.unwrap();
+        let (job_id, claimed_id) = seed_claimed(db.as_ref(), tc, process.id, "shutdown-1").await;
+        ctx.ledger_set(claimed_id, crate::context::ClaimState::CleanupPending);
+        ctx.record_cleanup_retry(job_id, claimed_id);
+
+        worker
+            .shutdown_worker_process(&process, std::time::Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        assert!(
+            query_builder::processes::find_by_id(db.as_ref(), tc, process.id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            query_builder::claimed_executions::find_by_job_id(db.as_ref(), tc, job_id)
+                .await
+                .unwrap()
+                .is_none(),
+            "CleanupPending claim must be flushed before shutdown deregisters the process"
+        );
+        assert!(
+            query_builder::failed_executions::find_by_job_id(db.as_ref(), tc, job_id)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(ctx.ledger_snapshot().get(&claimed_id).is_none());
+    }
+
+    #[tokio::test]
+    async fn reconcile_cleanup_retry_respects_max_items_per_tick() {
+        let (ctx, db, worker) = setup_worker().await;
+        let tc = &ctx.table_config;
+
+        let process = worker.on_start(db.as_ref()).await.unwrap();
+        let (job1, claimed1) = seed_claimed(db.as_ref(), tc, process.id, "cap-1").await;
+        let (job2, claimed2) = seed_claimed(db.as_ref(), tc, process.id, "cap-2").await;
+        ctx.ledger_set(claimed1, crate::context::ClaimState::CleanupPending);
+        ctx.ledger_set(claimed2, crate::context::ClaimState::CleanupPending);
+        ctx.record_cleanup_retry(job1, claimed1);
+        ctx.record_cleanup_retry(job2, claimed2);
+
+        // First bounded tick handles only 1 residual and keeps the second queued.
+        worker.reconcile_cleanup_retry(&ctx, Some(1), None).await;
+        assert!(
+            query_builder::failed_executions::find_by_job_id(db.as_ref(), tc, job1)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            query_builder::claimed_executions::find_by_job_id(db.as_ref(), tc, job2)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Second bounded tick drains the remaining residual.
+        worker.reconcile_cleanup_retry(&ctx, Some(1), None).await;
+        assert!(
+            query_builder::failed_executions::find_by_job_id(db.as_ref(), tc, job2)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            query_builder::claimed_executions::find_by_job_id(db.as_ref(), tc, job2)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_cleanup_retry_rotates_failures_to_prevent_starvation() {
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+        let (ctx, db, worker) = setup_worker().await;
+        let tc = &ctx.table_config;
+
+        let process = worker.on_start(db.as_ref()).await.unwrap();
+        let (bad_job, bad_claimed) = seed_claimed(db.as_ref(), tc, process.id, "bad-head").await;
+        let (good_job, good_claimed) = seed_claimed(db.as_ref(), tc, process.id, "good-tail").await;
+        ctx.ledger_set(bad_claimed, crate::context::ClaimState::CleanupPending);
+        ctx.ledger_set(good_claimed, crate::context::ClaimState::CleanupPending);
+        ctx.record_cleanup_retry(bad_job, bad_claimed);
+        ctx.record_cleanup_retry(good_job, good_claimed);
+
+        // Keep `bad_job` failing permanently while `good_job` is healthy.
+        db.execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            format!(
+                "CREATE TRIGGER fail_bad_job \
+                 BEFORE INSERT ON {} \
+                 WHEN NEW.job_id = {} \
+                 BEGIN \
+                   SELECT RAISE(ABORT, 'persistent error for bad_job'); \
+                 END;",
+                tc.failed_executions, bad_job
+            ),
+        ))
+        .await
+        .unwrap();
+
+        // Tick 1 (cap=1): attempts `bad_job`, fails, and rotates it behind `good_job`.
+        worker.reconcile_cleanup_retry(&ctx, Some(1), None).await;
+        assert!(
+            query_builder::claimed_executions::find_by_job_id(db.as_ref(), tc, bad_job)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            query_builder::claimed_executions::find_by_job_id(db.as_ref(), tc, good_job)
+                .await
+                .unwrap()
+                .is_some()
+        );
+
+        // Tick 2 (cap=1): must pick `good_job` first and reconcile it (no starvation).
+        worker.reconcile_cleanup_retry(&ctx, Some(1), None).await;
+        assert!(
+            query_builder::failed_executions::find_by_job_id(db.as_ref(), tc, good_job)
+                .await
+                .unwrap()
+                .is_some(),
+            "healthy tail item must not be starved by a permanently failing head item"
+        );
+        assert!(
+            query_builder::claimed_executions::find_by_job_id(db.as_ref(), tc, good_job)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            query_builder::claimed_executions::find_by_job_id(db.as_ref(), tc, bad_job)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_cleanup_retry_finishes_batch_even_when_budget_expires_post_commit() {
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+        let (ctx, db, worker) = setup_worker().await;
+        let tc = &ctx.table_config;
+
+        let process = worker.on_start(db.as_ref()).await.unwrap();
+        let batch_id = query_builder::batches::insert(
+            db.as_ref(),
+            tc,
+            "batch-timeout-test",
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .id;
+        query_builder::batches::mark_enqueued(db.as_ref(), tc, batch_id)
+            .await
+            .unwrap();
+
+        let now = chrono::Utc::now().naive_utc();
+        let job1 = query_builder::jobs::insert(
+            db.as_ref(),
+            tc,
+            "default",
+            "TestJob",
+            Some("[]"),
+            0,
+            Some("batched-slow-sem"),
+            None,
+            Some("TestJob/slow"),
+            Some(batch_id),
+        )
+        .await
+        .unwrap();
+        crate::batch::track_jobs(
+            db.as_ref(),
+            &ctx,
+            batch_id,
+            &[(job1, 0, "batched-slow-sem")],
+        )
+        .await
+        .unwrap();
+        let claimed1 =
+            query_builder::claimed_executions::insert(db.as_ref(), tc, job1, Some(process.id), now)
+                .await
+                .unwrap();
+
+        // Seed semaphore row and slow its UPDATE via a SQLite trigger so the
+        // post-commit `unblock_after_commit` exceeds the short time budget.
+        let expires = now + chrono::Duration::seconds(60);
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            format!(
+                "INSERT INTO {} (\"key\", value, expires_at, created_at, updated_at) VALUES (?, 0, ?, ?, ?)",
+                tc.semaphores
+            ),
+            ["TestJob/slow".into(), expires.into(), now.into(), now.into()],
+        ))
+        .await
+        .unwrap();
+        db.execute_raw(Statement::from_string(
+            DbBackend::Sqlite,
+            format!(
+                "CREATE TRIGGER slow_sem_update \
+                 AFTER UPDATE ON {} \
+                 BEGIN \
+                   SELECT COUNT(*) FROM ( \
+                     WITH RECURSIVE r(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM r WHERE x < 200000) \
+                     SELECT x FROM r \
+                   ); \
+                 END;",
+                tc.semaphores
+            ),
+        ))
+        .await
+        .unwrap();
+
+        let (job2, claimed2) = seed_claimed(db.as_ref(), tc, process.id, "deferred-after").await;
+        ctx.ledger_set(claimed1, crate::context::ClaimState::CleanupPending);
+        ctx.ledger_set(claimed2, crate::context::ClaimState::CleanupPending);
+        ctx.record_cleanup_retry(job1, claimed1);
+        ctx.record_cleanup_retry(job2, claimed2);
+
+        // Tiny budget (1ms): item 1 starts before the deadline and MUST NOT be
+        // cancelled mid-flight during post-commit semaphore release, so its
+        // batch still finishes; item 2 is deferred because the budget expired
+        // before item 2 started.
+        worker
+            .reconcile_cleanup_retry(&ctx, None, Some(std::time::Duration::from_millis(1)))
+            .await;
+
+        assert!(
+            query_builder::failed_executions::find_by_job_id(db.as_ref(), tc, job1)
+                .await
+                .unwrap()
+                .is_some()
+        );
+        let batch = query_builder::batches::find_by_id(db.as_ref(), tc, batch_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            batch.finished_at.is_some(),
+            "batch must finish even when time budget expires during post-commit unblock"
+        );
+        assert_eq!(batch.failed_jobs, 1);
+
+        // Item 2 was deferred until a subsequent tick.
+        assert!(
+            query_builder::claimed_executions::find_by_job_id(db.as_ref(), tc, job2)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn cleanup_retry_queue_does_not_starve_tail_under_concurrent_arrivals() {
+        let mut q = crate::context::CleanupRetryQueue::default();
+        for i in 1..=51i64 {
+            q.push_back(i, i);
+        }
+
+        // Tick 1 pops ONLY the first 50, leaving item 51 at the front.
+        let batch1 = q.pop_front_up_to(Some(50));
+        assert_eq!(batch1.len(), 50);
+        assert_eq!(batch1[0], (1, 1));
+        assert_eq!(batch1[49], (50, 50));
+
+        // While tick 1 is running, 50 new items arrive concurrently at the back.
+        for i in 52..=101i64 {
+            q.push_back(i, i);
+        }
+        // Even if all 50 items from tick 1 failed and rotate to the back,
+        // item 51 MUST still be first on tick 2 (never starved by new arrivals).
+        for (j, c) in batch1 {
+            q.push_back(j, c);
+        }
+
+        let batch2 = q.pop_front_up_to(Some(50));
+        assert_eq!(batch2[0], (51, 51));
     }
 }
