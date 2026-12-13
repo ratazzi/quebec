@@ -4332,8 +4332,9 @@ impl Worker {
         //   3. a transient failure listing `claimed_executions` rolls back the
         //      process delete so standalone workers (which only run
         //      `fail_orphaned_executions` on startup) retry cleanly next tick;
-        //   4. after commit, each row's `fail_claimed` runs in its OWN small
-        //      transaction so one bad row rolls back only itself.
+        //   4. after commit, `fail_claimed_for_pruned_process` fails each row
+        //      in its OWN small transaction so one bad row rolls back only
+        //      itself.
         let mut pruned = 0usize;
         for process in stale_processes {
             let process_id = process.id;
@@ -4375,36 +4376,16 @@ impl Worker {
             })
             .to_string();
 
-            let mut failed = 0u64;
-            for execution in &claimed {
-                let job_id = execution.job_id;
-                let execution_id = execution.id;
-                let result =
-                    Self::fail_claimed(&self.ctx, db.as_ref(), job_id, execution_id, &error_msg)
-                        .await;
-
-                match result {
-                    Ok((true, released)) => {
-                        crate::core::finish_released_batches(&self.ctx, db.as_ref(), released)
-                            .await;
-                        failed += 1
-                    }
-                    Ok((false, _)) => {}
-                    Err(e) => warn!(
-                        "Failed to fail claimed execution {} (job {}) for stale process {}: {:?}; leaving it for the orphan-sweep",
-                        execution_id, job_id, process_id, e
-                    ),
-                }
-            }
-
-            warn!(
-                "Pruned stale process {} (pid={}, host={:?}), failed {} of {} claimed job(s)",
+            crate::process::fail_claimed_for_pruned_process(
+                &self.ctx,
+                db.as_ref(),
                 process_id,
                 process_pid,
-                process_hostname,
-                failed,
-                claimed.len()
-            );
+                process_hostname.as_deref(),
+                &claimed,
+                &error_msg,
+            )
+            .await;
         }
 
         Ok(pruned)

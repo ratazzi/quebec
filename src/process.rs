@@ -475,6 +475,52 @@ pub(crate) async fn prune_process_and_list_claims(
     .map_err(crate::dispatcher::flatten_txn_err)
 }
 
+/// Fail all claimed executions belonging to a process row that has ALREADY
+/// been deleted. Runs per-row best-effort so a single row's failure (e.g. an
+/// experimental queue-slot release error) rolls back only that row and leaves
+/// leftovers to the orphan-sweep (which matches claims whose process row no
+/// longer exists).
+pub(crate) async fn fail_claimed_for_pruned_process(
+    ctx: &Arc<AppContext>,
+    db: &DatabaseConnection,
+    process_id: i64,
+    process_pid: i32,
+    process_hostname: Option<&str>,
+    claimed: &[quebec_claimed_executions::Model],
+    error_msg: &str,
+) -> u64 {
+    let mut failed = 0u64;
+    for execution in claimed {
+        let job_id = execution.job_id;
+        let execution_id = execution.id;
+        let result =
+            crate::worker::Worker::fail_claimed(ctx, db, job_id, execution_id, error_msg).await;
+
+        match result {
+            Ok((true, released)) => {
+                crate::core::finish_released_batches(ctx, db, released).await;
+                failed += 1
+            }
+            Ok((false, _)) => {}
+            Err(e) => warn!(
+                "Failed to fail claimed execution {} (job {}) for process {}: {}; leaving it for the orphan-sweep",
+                execution_id, job_id, process_id, e
+            ),
+        }
+    }
+
+    warn!(
+        "Reaped process {} (pid={}, host={:?}), failed {} of {} claimed job(s)",
+        process_id,
+        process_pid,
+        process_hostname,
+        failed,
+        claimed.len()
+    );
+
+    failed
+}
+
 #[cfg(test)]
 mod heartbeat_expiry_tests {
     use super::heartbeat_expired;

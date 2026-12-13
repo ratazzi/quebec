@@ -9,9 +9,10 @@
 #![allow(dead_code)]
 
 use crate::context::AppContext;
-use crate::entities::quebec_claimed_executions;
 use crate::error::Result;
-use crate::process::{prune_process_and_list_claims, ProcessInfo, ProcessTrait};
+use crate::process::{
+    fail_claimed_for_pruned_process, prune_process_and_list_claims, ProcessInfo, ProcessTrait,
+};
 use crate::query_builder;
 use crate::worker::Worker;
 use async_trait::async_trait;
@@ -284,51 +285,6 @@ async fn fail_claimed_by_process_id_inner(
     .await;
 
     Ok((failed, 1))
-}
-
-/// Fail all claimed executions belonging to a process row that has ALREADY
-/// been deleted. Runs per-row best-effort so a single row's failure (e.g. an
-/// experimental queue-slot release error) rolls back only that row and leaves
-/// leftovers to the orphan-sweep (which matches claims whose process row no
-/// longer exists).
-async fn fail_claimed_for_pruned_process(
-    ctx: &Arc<AppContext>,
-    db: &DatabaseConnection,
-    process_id: i64,
-    process_pid: i32,
-    process_hostname: Option<&str>,
-    claimed: &[quebec_claimed_executions::Model],
-    error_msg: &str,
-) -> u64 {
-    let mut failed = 0u64;
-    for execution in claimed {
-        let job_id = execution.job_id;
-        let execution_id = execution.id;
-        let result = Worker::fail_claimed(ctx, db, job_id, execution_id, error_msg).await;
-
-        match result {
-            Ok((true, released)) => {
-                crate::core::finish_released_batches(ctx, db, released).await;
-                failed += 1
-            }
-            Ok((false, _)) => {}
-            Err(e) => warn!(
-                "Supervisor: failed to fail claimed execution {} (job {}) for process {}: {}; leaving it for the orphan-sweep",
-                execution_id, job_id, process_id, e
-            ),
-        }
-    }
-
-    warn!(
-        "Supervisor reaped process {} (pid={}, host={:?}), failed {} of {} claimed job(s)",
-        process_id,
-        process_pid,
-        process_hostname,
-        failed,
-        claimed.len()
-    );
-
-    failed
 }
 
 #[async_trait]
