@@ -3708,10 +3708,11 @@ pub mod processes {
 
     /// Find prunable (stale) processes with heartbeat before threshold.
     /// These are processes that have stopped sending heartbeats. The SELECT
-    /// locks them (see [`super::non_blocking_lock`]), but callers currently
-    /// do not hold a transaction across selection and pruning, so this only
-    /// covers the SELECT itself; concurrent supervisors can still select the
-    /// same stale process.
+    /// locks them (see [`super::non_blocking_lock`]), but callers do not
+    /// hold a transaction across selection and pruning, so this only covers
+    /// the SELECT itself. Callers must gate cleanup with [`prune_if_stale`]
+    /// so a process whose heartbeat recovered (or was already pruned by a
+    /// concurrent pruner) is skipped.
     pub async fn find_prunable<C>(
         db: &C,
         table_config: &TableConfig,
@@ -3741,6 +3742,29 @@ pub mod processes {
         C: ConnectionTrait,
     {
         delete_by_id(db, table_config, id).await
+    }
+
+    /// Atomically delete a process only if its heartbeat is still older than
+    /// `heartbeat_threshold`. Returns the number of rows deleted (`1` if this
+    /// caller won pruning ownership, `0` if the process recovered its heartbeat
+    /// or was already pruned by another caller).
+    pub async fn prune_if_stale<C>(
+        db: &C,
+        table_config: &TableConfig,
+        id: i64,
+        heartbeat_threshold: chrono::NaiveDateTime,
+    ) -> Result<u64, DbErr>
+    where
+        C: ConnectionTrait,
+    {
+        let table = Alias::new(&table_config.processes);
+        let query = Query::delete()
+            .from_table(table)
+            .and_where(Expr::col(col("id")).eq(id))
+            .and_where(Expr::col(col("last_heartbeat_at")).lt(heartbeat_threshold))
+            .to_owned();
+
+        execute_delete(db, query).await
     }
 }
 

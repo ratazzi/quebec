@@ -104,6 +104,65 @@ where
     Ok(())
 }
 
+/// Re-insert `batch_executions` tracking rows for manually retried failed jobs
+/// whose batches are still unfinished (`finished_at IS NULL`).
+///
+/// Manual retries (`retry_failed` / `retry_all_failed`) delete the job's row
+/// from `failed_executions` and re-enqueue the same `jobs` row. If its batch
+/// is still running, leaving it untracked lets the remaining sibling jobs
+/// finish the batch early with `failed_jobs == 0` and fire `on_success` even
+/// when the retried job is still running or fails again.
+///
+/// Already-finished batches are skipped so manual retries run outside the
+/// completed batch without mutating its final counters. Batches are locked in
+/// ascending `batch_id` order via `batches::add_jobs(..., 0)` before inserting
+/// into `batch_executions`, matching [`track_jobs`] and serializing against
+/// [`finalize`].
+pub async fn retrack_retried_jobs<C>(
+    txn: &C,
+    ctx: &AppContext,
+    jobs: &[crate::entities::quebec_jobs::Model],
+) -> std::result::Result<(), DbErr>
+where
+    C: ConnectionTrait,
+{
+    let mut by_batch: std::collections::BTreeMap<i64, Vec<i64>> = std::collections::BTreeMap::new();
+    for job in jobs {
+        if let Some(batch_id) = job.batch_id {
+            by_batch.entry(batch_id).or_default().push(job.id);
+        }
+    }
+    if by_batch.is_empty() {
+        return Ok(());
+    }
+
+    let table_config = &ctx.table_config;
+    for (batch_id, mut job_ids) in by_batch {
+        job_ids.sort_unstable();
+        job_ids.dedup();
+        if !batches::add_jobs(txn, table_config, batch_id, 0).await? {
+            warn!(
+                batch_id,
+                jobs = job_ids.len(),
+                "batch already finished; manual retry runs outside the batch"
+            );
+            continue;
+        }
+        // Clear any stale tracking row for the same job_id before inserting so
+        // the UNIQUE(job_id) constraint cannot fail the retry.
+        for &job_id in &job_ids {
+            batch_executions::delete_by_job_id_returning_batch(txn, table_config, job_id).await?;
+        }
+        batch_executions::insert_all(txn, table_config, batch_id, &job_ids).await?;
+        debug!(
+            batch_id,
+            jobs = job_ids.len(),
+            "batch: re-tracked manually retried jobs"
+        );
+    }
+    Ok(())
+}
+
 /// Drop the tracking row for a job that reached a terminal state. Returns the
 /// batch the job belonged to so the caller can run [`try_finish`] once its
 /// own transaction has committed. Cheap when the batches schema is absent.

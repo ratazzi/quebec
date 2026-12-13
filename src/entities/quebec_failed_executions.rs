@@ -56,7 +56,7 @@ async fn route_retried_job(
     table_config: &TableConfig,
     ctx: &Arc<AppContext>,
     job: &super::quebec_jobs::Model,
-) -> Result<(), DbErr> {
+) -> Result<Option<i64>, DbErr> {
     // Start its retry_on attempts over, and drop the previous attempt's slot
     // record: it gave that slot back when it failed.
     let job = &super::quebec_jobs::Model {
@@ -79,7 +79,7 @@ async fn route_retried_job(
             job.priority,
         )
         .await?;
-        return Ok(());
+        return Ok(None);
     }
 
     let Some(class) = ctx.class_concurrency(&job.class_name) else {
@@ -98,7 +98,7 @@ async fn route_retried_job(
             job.priority,
         )
         .await?;
-        return Ok(());
+        return Ok(None);
     };
 
     let acquired = crate::semaphore::acquire_semaphore(
@@ -120,7 +120,7 @@ async fn route_retried_job(
             job.priority,
         )
         .await?;
-        return Ok(());
+        return Ok(None);
     }
 
     // Slot taken — route per on_conflict so the limit is actually enforced.
@@ -132,9 +132,12 @@ async fn route_retried_job(
                 "Retried job `{}' discarded due to concurrency limit",
                 job.class_name
             );
-            // No batch release here: a manual retry never re-joins its batch
-            // (its tracking row went when the job failed), like Solid Queue.
             query_builder::jobs::mark_finished(txn, table_config, job.id).await?;
+            // Release any batch tracking row re-inserted by
+            // `retrack_retried_jobs` so a discarded retry never stalls its
+            // batch; caller runs `finish_released_batches` after commit.
+            let released = crate::batch::release_batched_job(txn, table_config, job).await?;
+            return Ok(released);
         }
         ConcurrencyConflict::Block => {
             let now = chrono::Utc::now().naive_utc();
@@ -156,7 +159,7 @@ async fn route_retried_job(
             .await?;
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Take `failed` off the table, returning whether this transaction did. The
@@ -273,6 +276,39 @@ impl Related<super::quebec_jobs::Entity> for Entity {
 
 impl ActiveModelBehavior for ActiveModel {}
 
+impl Model {
+    /// Internal retry helper that also returns the released batch id when a
+    /// concurrency `Discard` conflict immediately finished a re-tracked job,
+    /// so `admin::retry_failed` can run `finish_released_batches` after commit
+    /// without changing the public `Retryable` trait signature.
+    pub(crate) async fn retry_releasing_batch(
+        &self,
+        txn: &DatabaseTransaction,
+        table_config: &TableConfig,
+        ctx: &Arc<AppContext>,
+    ) -> Result<(bool, Option<i64>), DbErr> {
+        if !take_failed(txn, table_config, self).await? {
+            return Ok((false, None));
+        }
+        // The job row can be gone when it was cleared after the failed
+        // execution was read; there is nothing left to retry.
+        let Some(job) = query_builder::jobs::find_by_id(txn, table_config, self.job_id).await?
+        else {
+            return Ok((false, None));
+        };
+
+        // Re-track in `batch_executions` when the job belongs to an unfinished
+        // batch so removing its `failed_executions` row cannot let siblings
+        // finish the batch early as successful while this retry is still running.
+        crate::batch::retrack_retried_jobs(txn, ctx, std::slice::from_ref(&job)).await?;
+
+        let released = route_retried_job(txn, table_config, ctx, &job).await?;
+
+        info!("Retried failed job {}", self.job_id);
+        Ok((true, released))
+    }
+}
+
 // Implement Retryable for Model
 impl Retryable for Model {
     async fn retry(
@@ -281,20 +317,7 @@ impl Retryable for Model {
         table_config: &TableConfig,
         ctx: &Arc<AppContext>,
     ) -> Result<bool, DbErr> {
-        if !take_failed(txn, table_config, self).await? {
-            return Ok(false);
-        }
-        // The job row can be gone when it was cleared after the failed
-        // execution was read; there is nothing left to retry.
-        let Some(job) = query_builder::jobs::find_by_id(txn, table_config, self.job_id).await?
-        else {
-            return Ok(false);
-        };
-
-        route_retried_job(txn, table_config, ctx, &job).await?;
-
-        info!("Retried failed job {}", self.job_id);
-        Ok(true)
+        Ok(self.retry_releasing_batch(txn, table_config, ctx).await?.0)
     }
 
     async fn retry_all(
@@ -370,6 +393,64 @@ impl Discardable for Model {
     }
 }
 
+impl Entity {
+    /// Internal bulk-retry helper returning both the retried count and any
+    /// batches released by concurrency `Discard` conflicts, keeping the public
+    /// `Retryable` trait signature backwards-compatible.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn retry_all_releasing_batches(
+        &self,
+        txn: &DatabaseTransaction,
+        table_config: &TableConfig,
+        ctx: &Arc<AppContext>,
+        class_name: Option<&str>,
+        queue_name: Option<&str>,
+        since: Option<chrono::NaiveDateTime>,
+        until: Option<chrono::NaiveDateTime>,
+        error_like: Option<&str>,
+    ) -> Result<(u64, Vec<i64>), DbErr> {
+        let failed_executions = query_builder::failed_executions::find_all(
+            txn,
+            table_config,
+            class_name,
+            queue_name,
+            since,
+            until,
+            error_like,
+        )
+        .await?;
+
+        if failed_executions.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+
+        let taken = take_all_failed(txn, table_config, &failed_executions).await?;
+        let mut jobs = query_builder::jobs::find_by_ids(txn, table_config, taken).await?;
+
+        // Re-track retried jobs belonging to still-unfinished batches before
+        // routing them through concurrency locks.
+        crate::batch::retrack_retried_jobs(txn, ctx, &jobs).await?;
+
+        // Route each retried job through the concurrency check so the
+        // declared limit is enforced even on bulk retry (matches Solid
+        // Queue's `FailedExecution.retry_all` → `dispatch_jobs` →
+        // `Job.dispatch_all`). Each holds its semaphore row until commit, so
+        // go by concurrency key, then id, as `dispatch_all_one_by_one` does.
+        jobs.sort_by(|a, b| {
+            (a.concurrency_key.as_deref(), a.id).cmp(&(b.concurrency_key.as_deref(), b.id))
+        });
+        let mut released = Vec::new();
+        for job in &jobs {
+            if let Some(batch_id) = route_retried_job(txn, table_config, ctx, job).await? {
+                released.push(batch_id);
+            }
+        }
+
+        info!("Retried all {} failed jobs", jobs.len());
+        Ok((jobs.len() as u64, released))
+    }
+}
+
 // Implement Retryable for Entity
 impl Retryable for Entity {
     async fn retry(
@@ -395,38 +476,19 @@ impl Retryable for Entity {
         until: Option<chrono::NaiveDateTime>,
         error_like: Option<&str>,
     ) -> Result<u64, DbErr> {
-        let failed_executions = query_builder::failed_executions::find_all(
-            txn,
-            table_config,
-            class_name,
-            queue_name,
-            since,
-            until,
-            error_like,
-        )
-        .await?;
-
-        if failed_executions.is_empty() {
-            return Ok(0);
-        }
-
-        let taken = take_all_failed(txn, table_config, &failed_executions).await?;
-        let mut jobs = query_builder::jobs::find_by_ids(txn, table_config, taken).await?;
-
-        // Route each retried job through the concurrency check so the
-        // declared limit is enforced even on bulk retry (matches Solid
-        // Queue's `FailedExecution.retry_all` → `dispatch_jobs` →
-        // `Job.dispatch_all`). Each holds its semaphore row until commit, so
-        // go by concurrency key, then id, as `dispatch_all_one_by_one` does.
-        jobs.sort_by(|a, b| {
-            (a.concurrency_key.as_deref(), a.id).cmp(&(b.concurrency_key.as_deref(), b.id))
-        });
-        for job in &jobs {
-            route_retried_job(txn, table_config, ctx, job).await?;
-        }
-
-        info!("Retried all {} failed jobs", jobs.len());
-        Ok(jobs.len() as u64)
+        Ok(self
+            .retry_all_releasing_batches(
+                txn,
+                table_config,
+                ctx,
+                class_name,
+                queue_name,
+                since,
+                until,
+                error_like,
+            )
+            .await?
+            .0)
     }
 }
 

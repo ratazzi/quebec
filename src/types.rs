@@ -2079,6 +2079,13 @@ impl PyQuebec {
         let rt = self.rt.clone();
         let handles = self.handles.clone();
         let db = self.ctx.db.clone();
+        // Wait as long as graceful_shutdown would: the worker drains for up to
+        // 80% of effective_shutdown_timeout before it releases claims and runs
+        // on_stop, so a fixed 2s could close the pool underneath it.
+        let close_timeout = self
+            .ctx
+            .effective_shutdown_timeout()
+            .max(std::time::Duration::from_secs(2));
         py.detach(|| {
             rt.block_on(async move {
                 // Drain spawned tasks with timeout
@@ -2086,11 +2093,7 @@ impl PyQuebec {
                     let mut h = handles.lock().expect("Failed to lock handles");
                     h.drain(..).collect::<Vec<_>>()
                 };
-                let _ = tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    futures::future::join_all(tasks),
-                )
-                .await;
+                let _ = tokio::time::timeout(close_timeout, futures::future::join_all(tasks)).await;
                 // AppContext and executions retain Arc references to the pool.
                 // Close the shared pool explicitly; try_unwrap cannot succeed
                 // while self.ctx still owns it.

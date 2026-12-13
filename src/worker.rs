@@ -13,6 +13,7 @@ use tracing::{debug, error, info, trace, warn};
 use pyo3::exceptions::PyBaseException;
 use pyo3::exceptions::PyException;
 use pyo3::prelude::*;
+use pyo3::IntoPyObjectExt;
 
 use sea_orm::TransactionTrait;
 use sea_orm::*;
@@ -645,7 +646,7 @@ impl Runnable {
     /// Build the job instance handed to error-strategy handlers as the first
     /// argument, mirroring ActiveJob's `yield self, error` (the block's first
     /// parameter is the job instance), and the instance `after_discard` runs
-    /// on: instantiate the job class and stamp its id.
+    /// on: instantiate the job class and hydrate its persisted metadata.
     /// Falls back to `None` so the handler still receives `error`.
     fn build_job_instance<'py>(
         &self,
@@ -653,24 +654,160 @@ impl Runnable {
         job: &quebec_jobs::Model,
     ) -> Option<Bound<'py, PyAny>> {
         let instance = self.handler.bind(py).call0().ok()?;
-        instance.setattr("id", job.id).ok();
-        Self::inject_batch_ids(&instance, job, None).ok();
+        Self::hydrate_job_instance(&instance, job, None).ok();
         Some(instance)
     }
 
-    /// Stamp the batch ids `BaseClass.batch` reads: the member batch from the
-    /// jobs row, and for callback jobs the batch that enqueued them (carried
-    /// only in the serialized envelope, as in Active Job).
-    fn inject_batch_ids(
+    /// Look up `name` statically across `cls.__mro__` via each class's
+    /// `__dict__`, without invoking `__get__`, `__getattr__`, or any user
+    /// property/descriptor code.
+    fn static_mro_lookup<'py>(cls: &Bound<'py, PyType>, name: &str) -> Option<Bound<'py, PyAny>> {
+        cls.getattr("__mro__")
+            .ok()?
+            .cast_into::<PyTuple>()
+            .ok()?
+            .iter()
+            .find_map(|base| base.getattr("__dict__").ok()?.get_item(name).ok())
+    }
+
+    /// Whether `raw` (fetched statically from a class `__dict__`) is a Python
+    /// descriptor (`@property`, custom descriptor, method/function, PyO3
+    /// `getset_descriptor`, `__slots__` `member_descriptor`) or callable.
+    fn is_descriptor_or_callable(raw: &Bound<'_, PyAny>) -> bool {
+        let ty = raw.get_type();
+        let has_descriptor_hook = ty.getattr("__get__").is_ok()
+            || ty.getattr("__set__").is_ok()
+            || ty.getattr("__delete__").is_ok();
+        has_descriptor_hook || raw.is_callable()
+    }
+
+    /// Store `value` for a metadata field a subclass shadowed, found by static
+    /// MRO lookup. Neither path goes through the instance's `__setattr__`, and
+    /// no user `@property` or custom descriptor ever runs:
+    ///
+    /// - Built-in `__slots__` `member_descriptor`: stored through the slot's
+    ///   own `__set__`.
+    /// - Plain non-descriptor, non-callable class attribute (e.g. `id = None`,
+    ///   `executions = -1`, `priority = 3`): stored in `instance.__dict__`.
+    /// - Anything else (not shadowed, `@property`, custom descriptor, method,
+    ///   PyO3 `getset_descriptor`): skipped.
+    fn stamp_shadowed_metadata_attr<'py>(
+        instance: &Bound<'py, PyAny>,
+        cls: &Bound<'py, PyType>,
+        inst_dict: Option<&Bound<'py, PyDict>>,
+        member_descriptor_type: &Bound<'py, PyAny>,
+        name: &str,
+        value: Bound<'py, PyAny>,
+    ) {
+        match Self::static_mro_lookup(cls, name) {
+            Some(raw) if raw.get_type().is(member_descriptor_type) => {
+                let _ = raw.call_method1("__set__", (instance, value));
+            }
+            Some(raw) if !Self::is_descriptor_or_callable(&raw) => {
+                if let Some(dict) = inst_dict {
+                    let _ = dict.set_item(name, value);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Populate persisted job metadata onto a freshly constructed Python job
+    /// instance before invoking `perform()`, hooks, or error-strategy handlers.
+    ///
+    /// For `ActiveJob` subclasses (all registered jobs), writes directly into
+    /// the Rust `ActiveJob` struct so PyO3 getters (`id`, `executions`,
+    /// `active_job_id`, `queue_name`, `priority`, `class_name`, `arguments`,
+    /// `scheduled_at`, `finished_at`, `concurrency_key`, `created_at`,
+    /// `updated_at`, `batch_id`, `callback_batch_id`) reflect the persisted
+    /// database row rather than `ActiveJob::new()` defaults. A subclass that
+    /// shadows one of those fields with a plain class attribute or a
+    /// `__slots__` entry gets the persisted value stamped there as well (see
+    /// `stamp_shadowed_metadata_attr`).
+    ///
+    /// Any other handler class keeps the previous behavior: only `id` and
+    /// `executions` are set.
+    fn hydrate_job_instance(
         instance: &Bound<'_, PyAny>,
         job: &quebec_jobs::Model,
         parsed_arguments: Option<&serde_json::Value>,
     ) -> PyResult<()> {
-        instance.setattr("_batch_id", job.batch_id)?;
+        let executions = parsed_arguments.map_or_else(
+            || crate::utils::get_executions(job.arguments.as_deref()),
+            crate::utils::get_executions_from_value,
+        );
         let callback_batch_id = parsed_arguments.map_or_else(
             || crate::utils::get_callback_batch_id(job.arguments.as_deref()),
             crate::utils::get_callback_batch_id_from_value,
         );
+
+        if let Ok(active_job) = instance.cast::<crate::types::ActiveJob>() {
+            let active_job_id = job.active_job_id.as_deref().unwrap_or("");
+            let arguments = job.arguments.as_deref().unwrap_or("[]");
+            let scheduled_at = job.scheduled_at.unwrap_or(job.created_at);
+            {
+                let mut inner = active_job.borrow_mut();
+                inner.id = Some(job.id);
+                inner.queue_name = job.queue_name.clone();
+                inner.class_name = job.class_name.clone();
+                inner.arguments = arguments.to_string();
+                inner.priority = job.priority;
+                inner.executions = executions;
+                inner.active_job_id = active_job_id.to_string();
+                inner.scheduled_at = scheduled_at;
+                inner.finished_at = job.finished_at;
+                inner.concurrency_key = job.concurrency_key.clone();
+                inner.created_at = Some(job.created_at);
+                inner.updated_at = Some(job.updated_at);
+                inner.batch_id = job.batch_id;
+                inner.callback_batch_id = callback_batch_id;
+            }
+
+            let py = instance.py();
+            let fields = [
+                ("id", job.id.into_bound_py_any(py)?),
+                ("executions", executions.into_bound_py_any(py)?),
+                ("queue_name", job.queue_name.as_str().into_bound_py_any(py)?),
+                ("class_name", job.class_name.as_str().into_bound_py_any(py)?),
+                ("arguments", arguments.into_bound_py_any(py)?),
+                ("priority", job.priority.into_bound_py_any(py)?),
+                ("active_job_id", active_job_id.into_bound_py_any(py)?),
+                ("scheduled_at", scheduled_at.into_bound_py_any(py)?),
+                ("finished_at", job.finished_at.into_bound_py_any(py)?),
+                ("created_at", job.created_at.into_bound_py_any(py)?),
+                ("updated_at", job.updated_at.into_bound_py_any(py)?),
+                (
+                    "concurrency_key",
+                    job.concurrency_key.as_deref().into_bound_py_any(py)?,
+                ),
+                ("batch_id", job.batch_id.into_bound_py_any(py)?),
+                (
+                    "callback_batch_id",
+                    callback_batch_id.into_bound_py_any(py)?,
+                ),
+            ];
+            let cls = instance.get_type();
+            let inst_dict = instance
+                .getattr("__dict__")
+                .ok()
+                .and_then(|d| d.cast_into::<PyDict>().ok());
+            let member_descriptor_type = py.import("types")?.getattr("MemberDescriptorType")?;
+            for (name, value) in fields {
+                Self::stamp_shadowed_metadata_attr(
+                    instance,
+                    &cls,
+                    inst_dict.as_ref(),
+                    &member_descriptor_type,
+                    name,
+                    value,
+                );
+            }
+        } else {
+            instance.setattr("id", job.id)?;
+            instance.setattr("executions", executions)?;
+        }
+
+        instance.setattr("_batch_id", job.batch_id)?;
         instance.setattr("_callback_batch_id", callback_batch_id)
     }
 
@@ -944,13 +1081,10 @@ impl Runnable {
         // Parse task parameters from original args (without continuation metadata)
         let (args, kwargs) = Self::parse_job_arguments_from_json(py, &original_args)?;
 
-        // Create Python instance and invoke
+        // Create Python instance and hydrate persisted job metadata before invoke
         let bound = self.handler.bind(py);
         let instance = bound.call0()?;
-        instance.setattr("id", job.id)?;
-        let executions = crate::utils::get_executions_from_value(&original_args);
-        instance.setattr("executions", executions)?;
-        Self::inject_batch_ids(&instance, job, Some(&original_args))?;
+        Self::hydrate_job_instance(&instance, job, Some(&original_args))?;
 
         // Check if the job class inherits from Continuable mixin
         // We check for _continuation attribute (defined in Continuable class) and verify it's None
@@ -4325,22 +4459,52 @@ impl Worker {
             count, threshold
         );
 
-        // Per-row AND per-process best-effort. We deliberately trade the old
-        // single-transaction atomicity (fail-all-rows + prune as one unit) for
-        // best-effort cleanup backed by the orphan-sweep: each row's
-        // `fail_claimed_execution` runs in its OWN small transaction so a single
-        // row's failure (e.g. an experimental queue-slot release error) rolls
-        // back only that row, not its siblings or the process prune. The process
-        // row is pruned regardless of whether some rows failed — once the row is
-        // gone, `fail_orphaned_executions` (which matches claimed rows whose
-        // process row no longer exists) becomes the safety net that reclaims the
-        // leftovers. A failure pruning one process is logged and skipped so it
-        // does not block pruning the remaining stale processes.
+        // Per-row AND per-process best-effort. We acquire pruning ownership AND
+        // snapshot the process's claimed executions inside one short
+        // transaction (`DELETE ... WHERE id = ? AND last_heartbeat_at < ?` +
+        // `SELECT claimed_executions`) so that:
+        //   1. a worker whose heartbeat recovered since `find_prunable` is NOT
+        //      pruned and none of its claimed executions are touched;
+        //   2. concurrent pruners are serialized — only the caller whose delete
+        //      affects 1 row proceeds to fail the process's claimed executions;
+        //   3. a transient failure listing `claimed_executions` rolls back the
+        //      process delete so standalone workers (which only run
+        //      `fail_orphaned_executions` on startup) retry cleanly next tick;
+        //   4. after commit, `fail_claimed_for_pruned_process` fails each row
+        //      in its OWN small transaction so one bad row rolls back only
+        //      itself.
         let mut pruned = 0usize;
         for process in stale_processes {
             let process_id = process.id;
             let process_pid = process.pid;
             let process_hostname = process.hostname.clone();
+
+            let claimed = match crate::process::prune_process_and_list_claims(
+                db.as_ref(),
+                &table_config,
+                process_id,
+                Some(threshold),
+            )
+            .await
+            {
+                Ok(Some(claimed)) => claimed,
+                Ok(None) => {
+                    info!(
+                        "Skipped pruning process {} (pid={}, host={:?}): heartbeat recovered or already pruned",
+                        process_id, process_pid, process_hostname
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    warn!(
+                        "Failed to prune stale process {} (pid={}, host={:?}): {:?}; will retry next tick",
+                        process_id, process_pid, process_hostname, e
+                    );
+                    continue;
+                }
+            };
+            pruned += 1;
+
             let error_msg = serde_json::json!({
                 "exception_class": "ProcessPrunedError",
                 "message": format!(
@@ -4350,66 +4514,16 @@ impl Worker {
             })
             .to_string();
 
-            let claimed = match query_builder::claimed_executions::find_by_process_id(
+            crate::process::fail_claimed_for_pruned_process(
+                &self.ctx,
                 db.as_ref(),
-                &table_config,
-                process_id,
-            )
-            .await
-            {
-                Ok(claimed) => claimed,
-                Err(e) => {
-                    warn!(
-                        "Failed to list claimed jobs for stale process {} (pid={}, host={:?}): {:?}; skipping this process for now",
-                        process_id, process_pid, process_hostname, e
-                    );
-                    continue;
-                }
-            };
-
-            let mut failed = 0u64;
-            for execution in &claimed {
-                let job_id = execution.job_id;
-                let execution_id = execution.id;
-                let result =
-                    Self::fail_claimed(&self.ctx, db.as_ref(), job_id, execution_id, &error_msg)
-                        .await;
-
-                match result {
-                    Ok((true, released)) => {
-                        crate::core::finish_released_batches(&self.ctx, db.as_ref(), released)
-                            .await;
-                        failed += 1
-                    }
-                    Ok((false, _)) => {}
-                    Err(e) => warn!(
-                        "Failed to fail claimed execution {} (job {}) for stale process {}: {:?}; leaving it for the orphan-sweep",
-                        execution_id, job_id, process_id, e
-                    ),
-                }
-            }
-
-            // Prune the process row even if some rows failed: this hands the
-            // leftovers to the orphan-sweep.
-            if let Err(e) =
-                query_builder::processes::prune(db.as_ref(), &table_config, process_id).await
-            {
-                warn!(
-                    "Failed to prune stale process {} (pid={}, host={:?}): {:?}; will retry next tick",
-                    process_id, process_pid, process_hostname, e
-                );
-                continue;
-            }
-
-            pruned += 1;
-            warn!(
-                "Pruned stale process {} (pid={}, host={:?}), failed {} of {} claimed job(s)",
                 process_id,
                 process_pid,
-                process_hostname,
-                failed,
-                claimed.len()
-            );
+                process_hostname.as_deref(),
+                &claimed,
+                &error_msg,
+            )
+            .await;
         }
 
         Ok(pruned)
