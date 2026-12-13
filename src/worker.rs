@@ -5503,6 +5503,8 @@ impl Worker {
         // a local invariant of the helper so neither caller can race the
         // release_all_claimed_executions snapshot below.
         self.ctx.graceful_shutdown.cancel();
+        // The outer graceful_shutdown force-quits once this budget is spent.
+        let shutdown_deadline = tokio::time::Instant::now() + self.ctx.effective_shutdown_timeout();
 
         // Call worker stop handlers before exiting.
         Python::attach(|py| {
@@ -5576,8 +5578,12 @@ impl Worker {
         // Best-effort bounded flush of any CleanupPending residuals before
         // `on_stop` removes our process record so recovered DB writes record
         // their failures right away rather than stranding orphaned claims on
-        // standalone workers until restart.
-        let shutdown_reconcile_budget = std::time::Duration::from_secs(2);
+        // standalone workers until restart. Take at most half of what is left
+        // of the shutdown budget (capped at 2s) so `on_stop` still runs before
+        // the outer timeout fires.
+        let shutdown_reconcile_budget =
+            (shutdown_deadline.saturating_duration_since(tokio::time::Instant::now()) / 2)
+                .min(std::time::Duration::from_secs(2));
         self.reconcile_cleanup_retry(&self.ctx, None, Some(shutdown_reconcile_budget))
             .await;
 
