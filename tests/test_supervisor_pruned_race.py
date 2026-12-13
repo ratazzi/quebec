@@ -178,7 +178,9 @@ class TestSupervisorPrunedRace:
         prefix = qc_with_sqlalchemy["prefix"]
         db_url = qc_with_sqlalchemy["db_url"]
         if not db_url.startswith("sqlite"):
-            pytest.skip("SQLite trigger used to deterministically interleave heartbeat recovery")
+            pytest.skip(
+                "SQLite trigger used to deterministically interleave heartbeat recovery"
+            )
 
         proc_a = _insert_process(
             session, prefix, kind="Worker", pid=44441, hostname="test-host"
