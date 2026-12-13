@@ -10,9 +10,7 @@ use tracing::{info, warn};
 
 use crate::context::{AppContext, ScheduledEntry};
 use crate::dialect::Dialect;
-use crate::entities::quebec_failed_executions::{
-    Discardable, Entity as FailedExecutionEntity, Retryable,
-};
+use crate::entities::quebec_failed_executions::{Discardable, Entity as FailedExecutionEntity};
 use crate::error::{QuebecError, Result};
 use crate::query_builder;
 
@@ -37,20 +35,25 @@ pub struct FailedFilter {
 /// Retry a single failed job. Returns false when no failed execution exists.
 pub async fn retry_failed(ctx: &Arc<AppContext>, job_id: i64) -> Result<bool> {
     let db = ctx.get_db().await?;
-    let ctx = ctx.clone();
-    let retried = db
-        .transaction::<_, bool, DbErr>(|txn| {
+    let txn_ctx = ctx.clone();
+    let (retried, released) = db
+        .transaction::<_, (bool, Option<i64>), DbErr>(|txn| {
             Box::pin(async move {
-                let table_config = &ctx.table_config;
+                let table_config = &txn_ctx.table_config;
                 match query_builder::failed_executions::find_by_job_id(txn, table_config, job_id)
                     .await?
                 {
-                    Some(model) => model.retry(txn, table_config, &ctx).await,
-                    None => Ok(false),
+                    Some(model) => {
+                        model
+                            .retry_releasing_batch(txn, table_config, &txn_ctx)
+                            .await
+                    }
+                    None => Ok((false, None)),
                 }
             })
         })
         .await?;
+    crate::core::finish_released_batches(ctx, &db, released).await;
     Ok(retried)
 }
 
@@ -78,15 +81,15 @@ pub async fn discard_failed(ctx: &Arc<AppContext>, job_id: i64) -> Result<bool> 
 /// Retry every failed job matching `filter`; returns the number retried.
 pub async fn retry_all_failed(ctx: &Arc<AppContext>, filter: FailedFilter) -> Result<u64> {
     let db = ctx.get_db().await?;
-    let ctx = ctx.clone();
-    let count = db
-        .transaction::<_, u64, DbErr>(|txn| {
+    let txn_ctx = ctx.clone();
+    let (count, released) = db
+        .transaction::<_, (u64, Vec<i64>), DbErr>(|txn| {
             Box::pin(async move {
                 FailedExecutionEntity
-                    .retry_all(
+                    .retry_all_releasing_batches(
                         txn,
-                        &ctx.table_config,
-                        &ctx,
+                        &txn_ctx.table_config,
+                        &txn_ctx,
                         filter.class_name.as_deref(),
                         filter.queue_name.as_deref(),
                         filter.since,
@@ -97,6 +100,7 @@ pub async fn retry_all_failed(ctx: &Arc<AppContext>, filter: FailedFilter) -> Re
             })
         })
         .await?;
+    crate::core::finish_released_batches(ctx, &db, released).await;
     Ok(count)
 }
 

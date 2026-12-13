@@ -611,6 +611,149 @@ def test_manual_retry_does_not_rejoin_batch(env) -> None:
     assert batch.failed_jobs == 1
 
 
+def test_manual_retry_while_batch_in_progress_retracks_and_blocks_false_success(
+    env,
+) -> None:
+    """Manual retry of a failed job in an unfinished batch must re-insert its
+    ``batch_executions`` tracking row.
+
+    Without re-tracking, removing the ``failed_executions`` row lets the
+    remaining sibling job finish the batch early with ``failed_jobs == 0`` and
+    fire ``on_success``, even while the retried job is still running or fails
+    again.
+    """
+    qc = env["qc"]
+    with qc.batch(
+        on_success=OnSuccess.build("ok"),
+        on_failure=OnFailure.build("bad"),
+    ) as batch:
+        bad = FailFast.perform_later(qc)
+        Record.perform_later(qc, "good")
+
+    # Claim both jobs; bad fails while good is still in flight.
+    exec_bad, exec_good = qc.drain_batch(2)
+    exec_bad.perform()
+    assert not batch.reload().finished
+    assert _count(env, "failed_executions") == 1
+    assert _count(env, "batch_executions") == 1
+
+    # Manually retry bad while good is still running: bad rejoins tracking
+    # without bumping total_jobs.
+    assert qc.retry_failed(bad.id) is True
+    assert _count(env, "failed_executions") == 0
+    assert _count(env, "batch_executions") == 2
+    assert batch.reload().total_jobs == 2
+
+    # Good finishes: batch MUST NOT finish yet because bad's retry is pending.
+    exec_good.perform()
+    assert not batch.reload().finished
+    assert _count(env, "batch_executions") == 1
+
+    # Now bad runs again and fails again, plus drain callbacks.
+    _drain(qc)
+    batch.reload()
+    assert batch.finished
+    assert batch.failed
+    assert not batch.succeeded
+    assert batch.total_jobs == 2
+    assert batch.failed_jobs == 1
+    assert batch.completed_jobs == 1
+    assert "bad: 1 jobs failed!" in Record.values
+    assert not any(v.startswith("ok:") for v in Record.values)
+
+
+def test_retry_all_failed_while_batch_in_progress_retracks_batch(env) -> None:
+    qc = env["qc"]
+    with qc.batch(
+        on_success=OnSuccess.build("ok"),
+        on_failure=OnFailure.build("bad"),
+    ) as batch:
+        FailFast.perform_later(qc)
+        Record.perform_later(qc, "good")
+
+    exec_bad, exec_good = qc.drain_batch(2)
+    exec_bad.perform()
+    assert not batch.reload().finished
+
+    assert qc.retry_all_failed() == 1
+    assert _count(env, "batch_executions") == 2
+
+    exec_good.perform()
+    assert not batch.reload().finished
+
+    _drain(qc)
+    batch.reload()
+    assert batch.failed
+    assert batch.failed_jobs == 1
+    assert batch.completed_jobs == 1
+    assert "bad: 1 jobs failed!" in Record.values
+    assert not any(v.startswith("ok:") for v in Record.values)
+
+
+class FailDiscardOnConflict(quebec.BaseClass):
+    concurrency_limit = 1
+    concurrency_duration = 60
+    concurrency_on_conflict = quebec.ConcurrencyConflict.Discard
+
+    def concurrency_key(self, *args, **kwargs) -> str:
+        return "shared"
+
+    def perform(self, value) -> None:
+        if value == "holder":
+            Record.values.append("holder")
+            return
+        raise ValueError(f"fail {value}")
+
+
+@pytest.mark.parametrize("use_bulk", [False, True])
+def test_manual_retry_concurrency_discard_releases_batch_tracking(
+    env, use_bulk: bool
+) -> None:
+    """When a manually retried job in an unfinished batch is immediately
+    discarded by a concurrency ``Discard`` conflict, its re-inserted
+    ``batch_executions`` row must be released in the same transaction so the
+    batch finishes cleanly instead of stalling at ``pending_jobs == 1``."""
+    qc = env["qc"]
+    qc.register_job(FailDiscardOnConflict)
+
+    with qc.batch(on_finish=OnFinish.build("discard")) as batch:
+        bad = FailDiscardOnConflict.perform_later(qc, "a")
+        Record.perform_later(qc, "b")
+
+    exec_bad, exec_good = qc.drain_batch(2)
+    exec_bad.perform()
+    assert not batch.reload().finished
+    assert _count(env, "failed_executions") == 1
+    assert _count(env, "batch_executions") == 1
+
+    # Take the same class concurrency slot outside the batch so retrying `bad`
+    # hits ConcurrencyConflict::Discard.
+    FailDiscardOnConflict.perform_later(qc, "holder")
+    exec_holder = qc.drain_one()
+
+    if use_bulk:
+        assert qc.retry_all_failed() == 1
+    else:
+        assert qc.retry_failed(bad.id) is True
+
+    # `bad` was discarded & finished, so only `exec_good` remains tracked.
+    assert _count(env, "failed_executions") == 0
+    assert _count(env, "batch_executions") == 1
+    assert batch.reload().pending_jobs == 1
+
+    exec_good.perform()
+    exec_holder.perform()
+    _drain(qc)
+
+    batch.reload()
+    assert batch.finished
+    assert batch.succeeded
+    assert batch.pending_jobs == 0
+    assert batch.completed_jobs == 2
+    assert batch.failed_jobs == 0
+    assert Record.values.count(f"finish discard#{batch.id}: 2 total") == 1
+
+
 def test_discard_failed_releases_batch(env) -> None:
     qc = env["qc"]
     with qc.batch() as batch:
