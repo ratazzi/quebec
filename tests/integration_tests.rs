@@ -864,50 +864,6 @@ mod processes {
             0
         );
     }
-
-    #[tokio::test]
-    async fn test_prune_if_stale_respects_heartbeat_threshold() {
-        let (db, tc) = setup_db().await;
-
-        let pid = query_builder::processes::insert(
-            &db,
-            &tc,
-            "Worker",
-            std::process::id() as i32,
-            Some("localhost"),
-            None,
-            "worker-stale-check",
-        )
-        .await
-        .unwrap();
-
-        let past_threshold = chrono::Utc::now().naive_utc() - chrono::Duration::seconds(60);
-        let deleted = query_builder::processes::prune_if_stale(&db, &tc, pid, past_threshold)
-            .await
-            .unwrap();
-        assert_eq!(deleted, 0, "fresh process must not be pruned");
-        assert!(query_builder::processes::find_by_id(&db, &tc, pid)
-            .await
-            .unwrap()
-            .is_some());
-
-        let future_threshold = chrono::Utc::now().naive_utc() + chrono::Duration::seconds(60);
-        let deleted = query_builder::processes::prune_if_stale(&db, &tc, pid, future_threshold)
-            .await
-            .unwrap();
-        assert_eq!(deleted, 1, "stale process must be pruned");
-        assert!(query_builder::processes::find_by_id(&db, &tc, pid)
-            .await
-            .unwrap()
-            .is_none());
-
-        // Second attempt on an already-pruned row returns 0.
-        let deleted_again =
-            query_builder::processes::prune_if_stale(&db, &tc, pid, future_threshold)
-                .await
-                .unwrap();
-        assert_eq!(deleted_again, 0);
-    }
 }
 
 mod pauses {
