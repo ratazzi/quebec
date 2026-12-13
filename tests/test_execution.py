@@ -546,3 +546,45 @@ def test_shadowed_batch_id_receives_persisted_batch(
     qc.drain_one().perform()
 
     assert job_class.seen == [batch.id]
+
+
+class BatchMemberJob(quebec.BaseClass):
+    def perform(self) -> None:
+        pass
+
+
+class SlottedCallbackBatchIdJob(quebec.BaseClass):
+    __slots__ = ("callback_batch_id",)
+    seen: list = []
+
+    def perform(self) -> None:
+        type(self).seen.append(self.callback_batch_id)
+
+
+class ShadowedCallbackBatchIdJob(quebec.BaseClass):
+    callback_batch_id = None
+    seen: list = []
+
+    def perform(self) -> None:
+        type(self).seen.append(self.callback_batch_id)
+
+
+@pytest.mark.parametrize(
+    "callback_class", [SlottedCallbackBatchIdJob, ShadowedCallbackBatchIdJob]
+)
+def test_shadowed_callback_batch_id_receives_finished_batch(
+    qc_with_sqlalchemy, callback_class
+) -> None:
+    """A batch callback shadowing `callback_batch_id` with a `__slots__` entry or
+    a plain class attribute still sees the batch that enqueued it."""
+    qc = qc_with_sqlalchemy["qc"]
+    callback_class.seen = []
+    qc.register_job(BatchMemberJob)
+    qc.register_job(callback_class)
+
+    with qc.batch(on_success=callback_class.build()) as batch:
+        BatchMemberJob.perform_later(qc)
+    qc.drain_one().perform()  # the member; finishing the batch enqueues the callback
+    qc.drain_one().perform()  # the callback
+
+    assert callback_class.seen == [batch.id]
