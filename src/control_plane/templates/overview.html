@@ -113,13 +113,13 @@
           <tbody class="bg-white divide-y divide-gray-200">
             {% for queue in queue_stats %}
             <tr>
-              <td class="px-3 py-3 sm:px-6 sm:py-4 whitespace-nowrap">
+              <td class="px-3 py-3 sm:px-6 sm:py-4 whitespace-nowrap text-sm">
                 <a href="{{ base_path }}/queues/{{ queue.name }}" data-turbo-action="advance" class="text-gray-900 hover:underline">{{ queue.name }}</a>
               </td>
-              <td class="px-3 py-3 sm:px-6 sm:py-4 whitespace-nowrap">{{ queue.jobs_processed }}</td>
-              <td class="px-3 py-3 sm:px-6 sm:py-4 whitespace-nowrap">{{ queue.avg_duration }}</td>
-              <td class="px-3 py-3 sm:px-6 sm:py-4 whitespace-nowrap">{{ queue.failed_rate }}%</td>
-              <td class="px-3 py-3 sm:px-6 sm:py-4 whitespace-nowrap">
+              <td class="px-3 py-3 sm:px-6 sm:py-4 whitespace-nowrap text-sm">{{ queue.jobs_processed }}</td>
+              <td class="px-3 py-3 sm:px-6 sm:py-4 whitespace-nowrap text-sm">{{ queue.avg_duration }}</td>
+              <td class="px-3 py-3 sm:px-6 sm:py-4 whitespace-nowrap text-sm">{{ queue.failed_rate }}%</td>
+              <td class="px-3 py-3 sm:px-6 sm:py-4 whitespace-nowrap text-sm">
                 {% if queue.status == "paused" %}
                 <span class="px-2 inline-flex text-xs leading-5 font-semibold rounded-full bg-yellow-100 text-yellow-800">Paused</span>
                 {% else %}
