@@ -517,6 +517,11 @@ class Supervisor:
             os.getpid(),
         )
         self._install_signal_handlers()
+        try:
+            self.qc.check_connection_budget(self.plan)
+        except Exception:
+            # Advisory only: never keep the fleet from starting.
+            logger.debug("Connection budget check failed", exc_info=True)
 
         try:
             self._setup_cgroup_root()

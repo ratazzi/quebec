@@ -674,13 +674,11 @@ impl PyQuebec {
         if self.ctx.dsn.is_sqlite() {
             return None;
         }
-        let needed = match role {
-            "worker" => u32::try_from(self.worker_threads_for_slot(slot))
-                .unwrap_or(u32::MAX)
-                .saturating_add(2),
-            "dispatcher" | "scheduler" => 5,
-            _ => return None,
+        let workers = match role {
+            "worker" => self.workers_config(),
+            _ => Vec::new(),
         };
+        let needed = self.connections_needed(role, slot, &workers)?;
         if !self.explicit_db_max_connections {
             return Some(needed);
         }
@@ -694,20 +692,63 @@ impl PyQuebec {
         None
     }
 
-    /// The thread count the worker in supervisor `slot` will run with, as
-    /// `apply_worker_config` resolves it from queue.yml.
-    fn worker_threads_for_slot(&self, slot: usize) -> u64 {
+    /// Pooled connections a supervised child of `role` needs; see
+    /// [`Self::child_pool_size`]. `None` for an unknown role. `workers` is
+    /// [`Self::workers_config`], which a caller sizing many slots reads once.
+    fn connections_needed(
+        &self,
+        role: &str,
+        slot: usize,
+        workers: &[crate::config::WorkerConfig],
+    ) -> Option<u32> {
+        match role {
+            "worker" => Some(
+                u32::try_from(self.worker_threads_for_slot(slot, workers))
+                    .unwrap_or(u32::MAX)
+                    .saturating_add(2),
+            ),
+            "dispatcher" | "scheduler" => Some(5),
+            _ => None,
+        }
+    }
+
+    /// Pooled connections a supervised child of `role` may hold under load:
+    /// what it needs, within an explicit `db_max_connections`, and never
+    /// fewer than the `db_min_connections` it keeps open.
+    fn connections_expected(
+        &self,
+        role: &str,
+        slot: usize,
+        workers: &[crate::config::WorkerConfig],
+    ) -> Option<u32> {
+        let opt = &self.ctx.connect_options;
+        let cap = opt
+            .get_max_connections()
+            .filter(|_| self.explicit_db_max_connections)
+            .unwrap_or(u32::MAX);
+        self.connections_needed(role, slot, workers)
+            .map(|needed| std::cmp::min(needed, cap))
+            .map(|size| std::cmp::max(size, opt.get_min_connections().unwrap_or(0)))
+    }
+
+    /// The `workers` entries of queue.yml that set worker thread counts; none
+    /// when an explicit `worker_threads` overrides them.
+    fn workers_config(&self) -> Vec<crate::config::WorkerConfig> {
         if self.ctx.has_explicit_worker_threads {
-            return self.ctx.worker_threads;
+            return Vec::new();
         }
         let env = self.ctx.config_env();
         crate::config::QueueConfig::find(env.as_deref())
             .ok()
             .and_then(|c| c.workers)
-            .and_then(|workers| {
-                slot_to_entry(slot, &workers, |w| w.processes.unwrap_or(1))
-                    .and_then(|(_, _, cfg)| cfg.threads)
-            })
+            .unwrap_or_default()
+    }
+
+    /// The thread count the worker in supervisor `slot` will run with, as
+    /// `apply_worker_config` resolves it from queue.yml.
+    fn worker_threads_for_slot(&self, slot: usize, workers: &[crate::config::WorkerConfig]) -> u64 {
+        slot_to_entry(slot, workers, |w| w.processes.unwrap_or(1))
+            .and_then(|(_, _, cfg)| cfg.threads)
             .map_or(self.ctx.worker_threads, u64::from)
     }
 
@@ -2313,6 +2354,33 @@ impl PyQuebec {
                     ))
                 })
             })
+        })
+    }
+
+    /// Supervisor: warn when the fleet in `plan` (`{"worker": n, ...}`) may
+    /// need more database connections than the server has free. Returns
+    /// `(estimate, free)`, or None on SQLite, which has no such limit.
+    fn check_connection_budget(
+        &self,
+        py: Python<'_>,
+        plan: HashMap<String, usize>,
+    ) -> PyResult<Option<(i64, i64)>> {
+        if self.ctx.dsn.is_sqlite() {
+            return Ok(None);
+        }
+        let workers = self.workers_config();
+        let expected = |role: &str| -> Vec<u32> {
+            (0..plan.get(role).copied().unwrap_or(0))
+                .filter_map(|slot| self.connections_expected(role, slot, &workers))
+                .collect()
+        };
+        let fleet = crate::supervisor::FleetShape {
+            workers: expected("worker"),
+            control: [expected("dispatcher"), expected("scheduler")].concat(),
+        };
+        let supervisor = crate::supervisor::Supervisor::new(self.ctx.clone());
+        self.run_admin(py, async move {
+            supervisor.check_connection_budget(&fleet).await
         })
     }
 

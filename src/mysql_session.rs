@@ -92,7 +92,7 @@ fn binlog_probe_outcome(
     }
 }
 
-fn mysql_error_number(e: &sqlx::Error) -> Option<u16> {
+pub(crate) fn mysql_error_number(e: &sqlx::Error) -> Option<u16> {
     match e {
         sqlx::Error::Database(db) => db
             .try_downcast_ref::<MySqlDatabaseError>()

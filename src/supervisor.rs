@@ -9,17 +9,164 @@
 #![allow(dead_code)]
 
 use crate::context::AppContext;
-use crate::error::Result;
+use crate::error::{QuebecError, Result};
+use crate::mysql_session::mysql_error_number;
 use crate::process::{
     fail_claimed_for_pruned_process, prune_process_and_list_claims, ProcessInfo, ProcessTrait,
 };
 use crate::query_builder;
 use crate::worker::Worker;
 use async_trait::async_trait;
-use sea_orm::DatabaseConnection;
+use sea_orm::sqlx::mysql::{MySqlConnectOptions, MySqlConnection};
+use sea_orm::sqlx::postgres::{PgConnectOptions, PgConnection};
+use sea_orm::sqlx::{self, Connection};
+use sea_orm::{DatabaseConnection, DbBackend};
 use std::sync::Arc;
 
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
+
+/// Pooled connections each process of a supervised fleet may hold.
+#[derive(Debug, Default)]
+pub struct FleetShape {
+    /// One entry per worker process.
+    pub workers: Vec<u32>,
+    /// One entry per dispatcher or scheduler process.
+    pub control: Vec<u32>,
+}
+
+impl FleetShape {
+    /// Database connections the fleet may hold at once under load. A worker
+    /// that listens for NOTIFY keeps one connection outside its pool, and
+    /// the supervisor itself holds one.
+    pub fn peak_connections(&self, listen: bool) -> i64 {
+        let pooled: i64 = self
+            .workers
+            .iter()
+            .chain(&self.control)
+            .map(|&n| i64::from(n))
+            .sum();
+        let listeners = if listen { self.workers.len() as i64 } else { 0 };
+        pooled + listeners + 1
+    }
+}
+
+/// The server's connection limit, the slots it keeps for superusers, and
+/// how many client connections are open now.
+#[derive(Debug, PartialEq)]
+pub struct ServerConnections {
+    pub max: i64,
+    pub reserved: i64,
+    pub in_use: i64,
+}
+
+impl ServerConnections {
+    /// Slots left for this fleet, not counting `own` connections the
+    /// caller already holds (they are part of the fleet's estimate).
+    pub fn free_for_fleet(&self, own: i64) -> i64 {
+        self.max - self.reserved - (self.in_use - own).max(0)
+    }
+}
+
+/// Longest the advisory connection budget check may hold up startup.
+const BUDGET_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Read the server's connection limits; `None` on SQLite, which has none.
+///
+/// Asks over a connection of its own, dropped when the caller gives up. A
+/// pooled one would keep its slot until the server answered, and so starve a
+/// small pool for as long as the server is blocked.
+async fn server_connections(
+    db: &DatabaseConnection,
+) -> std::result::Result<Option<ServerConnections>, sqlx::Error> {
+    match db.get_database_backend() {
+        DbBackend::Postgres => {
+            let options = db.get_postgres_connection_pool().connect_options();
+            postgres_connections(&options).await.map(Some)
+        }
+        DbBackend::MySql => {
+            let options = db.get_mysql_connection_pool().connect_options();
+            mysql_connections(&options).await.map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Whether the server turned a new connection away because a connection
+/// limit is reached, be it the server's, the database's or the user's.
+fn is_out_of_connections(e: &sqlx::Error) -> bool {
+    let Some(db) = e.as_database_error() else {
+        return false;
+    };
+    match mysql_error_number(e) {
+        // ER_CON_COUNT_ERROR, ER_TOO_MANY_USER_CONNECTIONS
+        Some(1040 | 1203) => true,
+        // ER_USER_LIMIT_REACHED covers an account's hourly quotas as well; the
+        // message names the resource.
+        Some(1226) => db.message().contains("max_user_connections"),
+        Some(_) => false,
+        // PostgreSQL's too_many_connections
+        None => db.code().as_deref() == Some("53300"),
+    }
+}
+
+/// PostgreSQL hides `backend_type` of other users' sessions from an ordinary
+/// role, so a session on a database with no visible type counts as a client.
+async fn postgres_connections(
+    options: &PgConnectOptions,
+) -> std::result::Result<ServerConnections, sqlx::Error> {
+    let mut conn = PgConnection::connect_with(options).await?;
+    let mut tx = conn.begin().await?;
+    // Ends the query on the server too if it blocks. LOCAL, so that behind a
+    // transaction pooler it doesn't outlive this transaction.
+    let limit = format!(
+        "SET LOCAL statement_timeout = {}",
+        BUDGET_CHECK_TIMEOUT.as_millis()
+    );
+    sqlx::query(sqlx::AssertSqlSafe(limit))
+        .execute(&mut *tx)
+        .await?;
+    let (max, reserved, in_use) = sqlx::query_as(
+        "SELECT current_setting('max_connections')::bigint, \
+                current_setting('superuser_reserved_connections')::bigint \
+                  + COALESCE(current_setting('reserved_connections', true)::bigint, 0), \
+                (SELECT count(*) FROM pg_stat_activity \
+                  WHERE datid IS NOT NULL \
+                    AND COALESCE(backend_type, 'client backend') = 'client backend')",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.rollback().await?;
+    conn.close().await?;
+    Ok(ServerConnections {
+        max,
+        reserved,
+        in_use,
+    })
+}
+
+async fn mysql_connections(
+    options: &MySqlConnectOptions,
+) -> std::result::Result<ServerConnections, sqlx::Error> {
+    let mut conn = MySqlConnection::connect_with(options).await?;
+    let (max,): (i64,) = sqlx::query_as("SELECT CAST(@@max_connections AS SIGNED)")
+        .fetch_one(&mut conn)
+        .await?;
+    // Global status, unlike PROCESSLIST, counts every client's threads
+    // without the PROCESS privilege, and needs no performance_schema.
+    let (_, threads): (String, String) =
+        sqlx::query_as("SHOW GLOBAL STATUS LIKE 'Threads_connected'")
+            .fetch_one(&mut conn)
+            .await?;
+    let in_use = threads
+        .parse()
+        .map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
+    conn.close().await?;
+    Ok(ServerConnections {
+        max,
+        reserved: 0,
+        in_use,
+    })
+}
 
 #[derive(Debug)]
 pub struct Supervisor {
@@ -41,6 +188,62 @@ impl Supervisor {
             process.id, process.pid, process.hostname
         );
         Ok(process.id)
+    }
+
+    /// Warn when `fleet` may need more database connections than the server
+    /// has free. Advisory: the fleet still starts, but once the server runs
+    /// out, processes wait on connection acquire timeouts under load.
+    /// Returns the estimate and the free connections (0 if the server refuses
+    /// new ones); `None` on SQLite. A server that doesn't answer within
+    /// `BUDGET_CHECK_TIMEOUT` is an error.
+    pub async fn check_connection_budget(&self, fleet: &FleetShape) -> Result<Option<(i64, i64)>> {
+        let db = self.ctx.get_db().await?;
+        let listen = self.ctx.use_listen_notify && self.ctx.dsn.is_postgres();
+        let estimate = fleet.peak_connections(listen);
+        let summary = format!(
+            "{} worker, {} dispatcher/scheduler process(es) and the supervisor",
+            fleet.workers.len(),
+            fleet.control.len(),
+        );
+        let limits = tokio::time::timeout(BUDGET_CHECK_TIMEOUT, server_connections(db.as_ref()))
+            .await
+            .map_err(|_| QuebecError::Timeout("reading the server's connection limits".into()))?;
+        let server = match limits {
+            Ok(Some(server)) => server,
+            Ok(None) => return Ok(None),
+            Err(e) if is_out_of_connections(&e) => {
+                warn!(
+                    "Connection budget: this fleet ({summary}) may hold up to {estimate} \
+                     database connections under load, but the server is already refusing new \
+                     ones: {e}. Raise its connection limit or free some connections; \
+                     otherwise processes may fail to connect."
+                );
+                return Ok(Some((estimate, 0)));
+            }
+            Err(e) => {
+                return Err(QuebecError::runtime(format!(
+                    "reading the server's connection limits: {e}"
+                )))
+            }
+        };
+        // `in_use` already has the supervisor's own connection and the probe's.
+        let free = server.free_for_fleet(2);
+        if estimate > free {
+            warn!(
+                "Connection budget: this fleet ({summary}) may hold up to {estimate} database \
+                 connections under load, but the server has about {free} free \
+                 (max_connections={}, {} reserved, {} in use). Raise max_connections, or run \
+                 fewer worker processes or threads; otherwise processes may time out \
+                 acquiring connections under load.",
+                server.max, server.reserved, server.in_use,
+            );
+        } else {
+            debug!(
+                "Connection budget: this fleet ({summary}) may hold up to {estimate} \
+                 connections; the server has about {free} free"
+            );
+        }
+        Ok(Some((estimate, free)))
     }
 
     /// Update heartbeat for a process row.
@@ -300,7 +503,7 @@ impl ProcessTrait for Supervisor {
 
 #[cfg(test)]
 mod tests {
-    use super::crashed_message;
+    use super::{crashed_message, FleetShape, ServerConnections};
 
     #[test]
     fn crashed_message_prints_hostname_without_option_wrapper() {
@@ -312,5 +515,28 @@ mod tests {
             crashed_message(7, 4242, None),
             "Child process 7 (pid=4242) crashed"
         );
+    }
+
+    #[test]
+    fn peak_counts_pools_listeners_and_the_supervisor() {
+        // Eight 10-thread workers and a dispatcher.
+        let fleet = FleetShape {
+            workers: vec![12; 8],
+            control: vec![5],
+        };
+        assert_eq!(fleet.peak_connections(true), 8 * (12 + 1) + 5 + 1);
+        assert_eq!(fleet.peak_connections(false), 8 * 12 + 5 + 1);
+    }
+
+    #[test]
+    fn free_slots_exclude_reserved_and_other_clients() {
+        let server = ServerConnections {
+            max: 100,
+            reserved: 3,
+            in_use: 6,
+        };
+        // The supervisor's own connection is not another client's.
+        assert_eq!(server.free_for_fleet(1), 92);
+        assert_eq!(server.free_for_fleet(10), 97);
     }
 }
