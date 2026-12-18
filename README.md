@@ -270,6 +270,8 @@ dispatchers:
 
 The supervisor forks `workers[].processes` worker children and `dispatchers[].processes` dispatcher children, each taking its config from the matching yml entry, and reforks any child that dies (matching Solid Queue's process model). Fork mode is opt-in via the env var so an existing config with `processes` set doesn't silently switch process model on upgrade; `spawn` is ignored in this mode. Outside supervisor mode the `processes` keys are ignored and Quebec uses the single-process threaded runtime.
 
+**Database connections.** Each child process has its own connection pool: `threads + 2` connections for a worker, 5 for a dispatcher or scheduler. On PostgreSQL a worker also keeps one LISTEN connection, and the supervisor holds one. The fleet above can therefore use up to `4 × (5 + 2 + 1) + 5 + 1 = 38` connections, plus 5 if it runs a scheduler. At startup the supervisor compares this with what the server has free (`max_connections` minus reserved slots and connections already open) and logs a warning if the fleet may not fit. In that case, raise `max_connections` or run fewer worker processes or threads. `QUEBEC_DB_MAX_CONNECTIONS` caps each process's pool, but a worker capped below `threads + 2` makes its threads wait on each other for a connection.
+
 On Linux the supervisor can also give each child a memory limit the kernel enforces — see [cgroup Memory Limits](#cgroup-memory-limits-linux-supervisor-mode).
 
 ### Force Queue Override (multi-branch development)
