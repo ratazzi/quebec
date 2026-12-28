@@ -120,7 +120,7 @@ class TestJobArguments:
         assert args_json is not None
 
         payload = json.loads(args_json)
-        assert payload["arguments"]["arguments"] == ["arg1", 42, True]
+        assert payload["arguments"] == ["arg1", 42, True]
 
     def test_job_with_kwargs(self, qc_with_sqlalchemy):
         """Job keyword arguments should be properly serialized."""
@@ -143,7 +143,7 @@ class TestJobArguments:
         assert args_json is not None
 
         payload = json.loads(args_json)
-        assert payload["arguments"]["arguments"] == [
+        assert payload["arguments"] == [
             {"name": "test", "value": 123, "_quebec_kwargs": True}
         ]
 
@@ -170,7 +170,7 @@ class TestJobArguments:
         assert args_json is not None
 
         payload = json.loads(args_json)
-        assert payload["arguments"]["arguments"] == [
+        assert payload["arguments"] == [
             {"nested": {"key": "value"}},
             [1, 2, 3],
             {"option": "enabled", "_quebec_kwargs": True},

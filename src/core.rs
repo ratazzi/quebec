@@ -225,6 +225,57 @@ pub(crate) async fn finish_released_batches(
     }
 }
 
+/// The fields an enqueue decides, written over a job's own serialization.
+struct EnvelopeFields<'a> {
+    class_name: &'a str,
+    active_job_id: &'a str,
+    queue_name: &'a str,
+    priority: i32,
+    batch_id: Option<i64>,
+    callback_batch_id: Option<i64>,
+}
+
+/// Build the `jobs.arguments` value in Solid Queue's format: Active Job's
+/// serialized params, one level deep, with `arguments` the plain argument
+/// array. `payload` is the job's own serialization
+/// (`{"arguments": [...], "continuation": {}, "resumptions": 0, ...}`); its
+/// keys are kept, with the routing fields this enqueue decides written over
+/// them. Single and bulk enqueue both store what this returns.
+fn job_params(
+    payload: &str,
+    fields: EnvelopeFields<'_>,
+    now: chrono::NaiveDateTime,
+) -> std::result::Result<String, DbErr> {
+    let mut params = match serde_json::from_str::<serde_json::Value>(payload)
+        .map_err(|e| DbErr::Custom(format!("Invalid JSON in arguments: {e}")))?
+    {
+        serde_json::Value::Object(map) => map,
+        args @ serde_json::Value::Array(_) => {
+            serde_json::Map::from_iter([("arguments".into(), args)])
+        }
+        _ => {
+            return Err(DbErr::Custom(
+                "Job arguments must be an object or array".into(),
+            ))
+        }
+    };
+    params.insert("job_class".into(), fields.class_name.into());
+    params.insert("job_id".into(), fields.active_job_id.into());
+    params.insert("provider_job_id".into(), fields.active_job_id.into());
+    params.insert("queue_name".into(), fields.queue_name.into());
+    params.insert("priority".into(), fields.priority.into());
+    params.insert("enqueued_at".into(), serde_json::json!(now));
+    // Same keys Active Job's BatchId extension serializes; omitted when unset
+    // so non-batched envelopes are unchanged.
+    if let Some(batch_id) = fields.batch_id {
+        params.insert("batch_id".into(), batch_id.into());
+    }
+    if let Some(callback_batch_id) = fields.callback_batch_id {
+        params.insert("callback_batch_id".into(), callback_batch_id.into());
+    }
+    Ok(crate::utils::build_job_params(serde_json::Value::Object(params)).to_string())
+}
+
 /// Core job enqueue logic, runs inside a transaction. The third element is
 /// the batch to re-check for completion once the transaction commits, set
 /// when a batched job was discarded on enqueue.
@@ -237,28 +288,18 @@ pub(crate) async fn enqueue_job(
     let table_config = &ctx.table_config;
     let now = chrono::Utc::now().naive_utc();
 
-    // Validate arguments JSON without full parsing (zero-copy validation)
-    let args: Box<serde_json::value::RawValue> = serde_json::from_str(&job.arguments)
-        .map_err(|e| DbErr::Custom(format!("Invalid JSON in arguments: {e}")))?;
-
-    let mut overrides = serde_json::json!({
-        "job_class": job.class_name,
-        "job_id": job.active_job_id,
-        "provider_job_id": job.active_job_id,
-        "queue_name": job.queue_name,
-        "priority": job.priority,
-        "arguments": args,
-        "enqueued_at": now,
-    });
-    // Same keys Active Job's BatchId extension serializes; omitted when unset
-    // so non-batched envelopes are unchanged.
-    if let Some(batch_id) = job.batch_id {
-        overrides["batch_id"] = serde_json::Value::from(batch_id);
-    }
-    if let Some(callback_batch_id) = job.callback_batch_id {
-        overrides["callback_batch_id"] = serde_json::Value::from(callback_batch_id);
-    }
-    let params = crate::utils::build_job_params(overrides);
+    let params = job_params(
+        &job.arguments,
+        EnvelopeFields {
+            class_name: &job.class_name,
+            active_job_id: &job.active_job_id,
+            queue_name: &job.queue_name,
+            priority: job.priority,
+            batch_id: job.batch_id,
+            callback_batch_id: job.callback_batch_id,
+        },
+        now,
+    )?;
 
     let concurrency_key = job.concurrency_key.as_deref().unwrap_or_default();
 
@@ -268,7 +309,7 @@ pub(crate) async fn enqueue_job(
         table_config,
         &job.queue_name,
         &job.class_name,
-        Some(&params.to_string()),
+        Some(&params),
         job.priority,
         Some(&job.active_job_id),
         Some(job.scheduled_at),
@@ -451,17 +492,27 @@ async fn enqueue_all_jobs(
     // and Quebec's own single-enqueue path)
     let bulk_rows: Vec<query_builder::jobs::BulkJobRow> = jobs
         .iter()
-        .map(|j| query_builder::jobs::BulkJobRow {
-            queue_name: j.queue_name.clone(),
-            class_name: j.class_name.clone(),
-            arguments: Some(j.arguments.clone()),
-            priority: j.priority,
-            active_job_id: j.active_job_id.clone(),
-            scheduled_at: Some(j.scheduled_at.unwrap_or(now)),
-            concurrency_key: j.concurrency_key.clone(),
-            batch_id: j.batch_id,
+        .map(|j| {
+            let fields = EnvelopeFields {
+                class_name: &j.class_name,
+                active_job_id: &j.active_job_id,
+                queue_name: &j.queue_name,
+                priority: j.priority,
+                batch_id: j.batch_id,
+                callback_batch_id: None,
+            };
+            Ok(query_builder::jobs::BulkJobRow {
+                queue_name: j.queue_name.clone(),
+                class_name: j.class_name.clone(),
+                arguments: Some(job_params(&j.arguments, fields, now)?),
+                priority: j.priority,
+                active_job_id: j.active_job_id.clone(),
+                scheduled_at: Some(j.scheduled_at.unwrap_or(now)),
+                concurrency_key: j.concurrency_key.clone(),
+                batch_id: j.batch_id,
+            })
         })
-        .collect();
+        .collect::<std::result::Result<_, DbErr>>()?;
 
     let job_models =
         query_builder::jobs::insert_all_returning(txn, table_config, &bulk_rows, now).await?;

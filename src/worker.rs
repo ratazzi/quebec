@@ -1137,8 +1137,9 @@ impl Runnable {
         let mut v = json_args;
 
         // Unwrap nested "arguments" key until we reach the actual Array.
-        // Flat (SQ/scheduler): {"arguments": [1, 2], ...}
-        // Double-nested (perform_later → enqueue_job): {"arguments": {"arguments": [1, 2], ...}, ...}
+        // Flat (Solid Queue format, written by every enqueue path): {"arguments": [1, 2], ...}
+        // Double-nested (rows written by perform_later before the format was
+        // unified): {"arguments": {"arguments": [1, 2], ...}, ...}
         while let serde_json::Value::Object(o) = v {
             match o.get("arguments") {
                 Some(next @ serde_json::Value::Array(_)) => {

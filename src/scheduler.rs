@@ -178,11 +178,10 @@ where
         .ok_or_else(|| DbErr::Custom("Task key is missing".to_string()))?;
 
     // Step 1: Create the job first
-    // Queue/priority precedence: YAML entry > class attribute > default.
-    // The original queue name is what we serialize into the `arguments`
-    // payload (audit trail); `routed_queue_name` below applies
-    // QUEBEC_FORCE_OVERRIDE_QUEUE for the persisted column and NOTIFY,
-    // matching the single/bulk enqueue paths.
+    // Queue/priority precedence: YAML entry > class attribute > default,
+    // then QUEBEC_FORCE_OVERRIDE_QUEUE has the last word. The routed queue is
+    // what the column, the `arguments` envelope, NOTIFY and enqueue hooks all
+    // see, matching the single/bulk enqueue paths.
     let defaults = ctx.get_runnable_defaults(&entry.class);
     let queue_name = entry
         .queue
@@ -190,6 +189,7 @@ where
         .or_else(|| defaults.as_ref().map(|d| d.queue_as.clone()))
         .unwrap_or_else(|| "default".to_string());
     let queue_name = queue_name.as_str();
+    let routed_queue_name = ctx.force_override_queue.as_deref().unwrap_or(queue_name);
     let priority = entry
         .priority
         .or_else(|| defaults.as_ref().map(|d| d.priority))
@@ -213,7 +213,7 @@ where
         "job_class": entry.class,
         "job_id": entry.key,
         "provider_job_id": active_job_id,
-        "queue_name": queue_name,
+        "queue_name": routed_queue_name,
         "priority": priority,
         "arguments": args,
         "scheduled_at": scheduled_at,
@@ -245,12 +245,6 @@ where
     };
     #[cfg(not(feature = "python"))]
     let concurrency_constraint: Option<crate::context::ConcurrencyConstraint> = None;
-
-    // QUEBEC_FORCE_OVERRIDE_QUEUE — applied after the `arguments` JSON was
-    // built so the payload keeps the original queue_name (audit trail) while
-    // the DB column / NOTIFY / enqueue hooks see the overridden value. Matches
-    // single/bulk; hooks must observe the value that will actually be routed.
-    let routed_queue_name = ctx.force_override_queue.as_deref().unwrap_or(queue_name);
 
     // Call enqueue hooks if overridden (before/around/after)
     #[cfg(feature = "python")]
