@@ -1850,8 +1850,19 @@ impl Execution {
         // The retry is a new job: the slot record belongs to this attempt,
         // and the retry records its own when it acquires one (in Solid Queue
         // the retry is re-serialized by Active Job and carries no record).
-        let arguments = crate::concurrency_lock::without_lock(arguments);
-        let arguments = arguments.as_str();
+        let retry_arguments = match serde_json::from_str::<serde_json::Value>(arguments) {
+            Ok(serde_json::Value::Object(mut params)) => {
+                params.remove(crate::concurrency_lock::CONCURRENCY_LOCK_KEY);
+                crate::utils::stamp_job_attempt(
+                    &mut params,
+                    chrono::Utc::now().naive_utc(),
+                    scheduled_at,
+                );
+                serde_json::Value::Object(params).to_string()
+            }
+            _ => arguments.to_string(),
+        };
+        let arguments = retry_arguments.as_str();
 
         let new_job_id = query_builder::jobs::insert(
             txn,

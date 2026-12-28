@@ -11,7 +11,7 @@ from datetime import timedelta
 import quebec
 from sqlalchemy import text
 
-from .helpers import get_job_by_active_job_id
+from .helpers import assert_job_timestamps, get_job_by_active_job_id
 
 
 class TestFailedJobs:
@@ -90,7 +90,8 @@ class TestFailedJobs:
 
         assert len(rows) == 2
         assert rows[0].finished_at is not None
-        assert rows[1].scheduled_at is not None
+        assert_job_timestamps(retried_arguments, rows[1].scheduled_at)
+        assert retried_arguments["provider_job_id"] is None
         assert original_arguments.get("executions", 0) == 0
         assert retried_arguments["executions"] == 1
         assert retried_arguments["exception_executions"]["[ValueError]"] == 1

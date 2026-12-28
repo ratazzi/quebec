@@ -209,18 +209,19 @@ where
 
     let active_job_id = crate::utils::generate_job_id();
 
-    let params = crate::utils::build_job_params(serde_json::json!({
+    let mut params = crate::utils::build_job_params(serde_json::json!({
         "job_class": entry.class,
-        "job_id": entry.key,
-        "provider_job_id": active_job_id,
+        "job_id": active_job_id,
         "queue_name": routed_queue_name,
         "priority": priority,
         "arguments": args,
-        "scheduled_at": scheduled_at,
-        "enqueued_at": now,
         "continuation": {},
         "resumptions": 0
     }));
+
+    if let serde_json::Value::Object(fields) = &mut params {
+        crate::utils::stamp_job_attempt(fields, now, scheduled_at);
+    }
 
     // Get concurrency constraint using runnable
     // Use normalized args (consistent with what's stored in the job)
@@ -273,10 +274,6 @@ where
                         let mut inner = cell.borrow_mut();
                         inner.queue_name = routed_queue_name.to_string();
                         inner.arguments = params.to_string();
-                        // Same unique id persisted as `jobs.active_job_id` /
-                        // `provider_job_id`. The recurring task key stays in
-                        // the arguments envelope as `job_id` for Solid Queue
-                        // compatibility — do not leak it onto the instance.
                         inner.active_job_id = active_job_id.clone();
                         inner.priority = priority;
                     }

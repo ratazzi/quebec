@@ -6,7 +6,7 @@ from datetime import timedelta
 import quebec
 from sqlalchemy import text
 
-from .helpers import get_job_by_active_job_id
+from .helpers import assert_job_timestamps, get_job_by_active_job_id
 
 
 class DefaultQueueJob(quebec.BaseClass):
@@ -466,12 +466,12 @@ def test_single_and_bulk_enqueue_store_the_same_solid_queue_envelope(
         assert payload["arguments"] == [1, {"source": "api", "_quebec_kwargs": True}]
         assert payload["job_class"] == "BulkJob"
         assert payload["job_id"] == job.active_job_id
-        assert payload["provider_job_id"] == job.active_job_id
+        assert payload["provider_job_id"] is None
         assert payload["queue_name"] == persisted["queue_name"] == "bulk-default"
         assert payload["priority"] == 0
         assert payload["executions"] == 0
         assert payload["exception_executions"] == {}
-        assert payload["enqueued_at"] is not None
+        assert_job_timestamps(payload, persisted["scheduled_at"])
         payloads[job] = payload
 
     assert set(payloads[single]) == set(payloads[bulk])
@@ -491,6 +491,52 @@ def test_single_and_bulk_enqueue_store_the_same_solid_queue_envelope(
         "continuation",
         "resumptions",
     } == set(payloads[single])
+
+
+def test_delayed_job_envelope_matches_scheduled_column(qc_with_sqlalchemy) -> None:
+    qc = qc_with_sqlalchemy["qc"]
+    qc.register_job(BulkJob)
+    delayed = BulkJob.set(wait=600)
+    single = delayed.perform_later(qc, 1)
+    bulk = qc.perform_all_later([delayed.build(2)])[0]
+
+    for job in (single, bulk):
+        row = get_job_by_active_job_id(
+            qc_with_sqlalchemy["session"],
+            qc_with_sqlalchemy["prefix"],
+            job.active_job_id,
+        )
+        payload = json.loads(row["arguments"])
+        assert_job_timestamps(payload, row["scheduled_at"])
+        assert payload["scheduled_at"] > payload["enqueued_at"]
+
+
+def test_float_arguments_round_trip_through_enqueue_and_worker(
+    qc_with_sqlalchemy,
+) -> None:
+    qc = qc_with_sqlalchemy["qc"]
+    received = []
+
+    class FloatJob(quebec.BaseClass):
+        def perform(self, value, *, other):
+            received.append((value, other))
+
+    qc.register_job(FloatJob)
+    value = 0.09274584338014791
+    other = 2.9160461631756104e-13
+    single = FloatJob.perform_later(qc, value, other=other)
+    bulk = qc.perform_all_later([FloatJob.build(value, other=other)])[0]
+
+    for job in (single, bulk):
+        row = get_job_by_active_job_id(
+            qc_with_sqlalchemy["session"],
+            qc_with_sqlalchemy["prefix"],
+            job.active_job_id,
+        )
+        args = json.loads(row["arguments"])["arguments"]
+        assert (args[0], args[1]["other"]) == (value, other)
+        qc.drain_one().perform()
+    assert received == [(value, other)] * 2
 
 
 def test_bulk_enqueue_in_batch_records_batch_id_in_envelope(

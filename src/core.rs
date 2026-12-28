@@ -231,6 +231,7 @@ struct EnvelopeFields<'a> {
     active_job_id: &'a str,
     queue_name: &'a str,
     priority: i32,
+    scheduled_at: chrono::NaiveDateTime,
     batch_id: Option<i64>,
     callback_batch_id: Option<i64>,
 }
@@ -261,10 +262,9 @@ fn job_params(
     };
     params.insert("job_class".into(), fields.class_name.into());
     params.insert("job_id".into(), fields.active_job_id.into());
-    params.insert("provider_job_id".into(), fields.active_job_id.into());
     params.insert("queue_name".into(), fields.queue_name.into());
     params.insert("priority".into(), fields.priority.into());
-    params.insert("enqueued_at".into(), serde_json::json!(now));
+    crate::utils::stamp_job_attempt(&mut params, now, fields.scheduled_at);
     // Same keys Active Job's BatchId extension serializes; omitted when unset
     // so non-batched envelopes are unchanged.
     if let Some(batch_id) = fields.batch_id {
@@ -295,6 +295,7 @@ pub(crate) async fn enqueue_job(
             active_job_id: &job.active_job_id,
             queue_name: &job.queue_name,
             priority: job.priority,
+            scheduled_at: job.scheduled_at,
             batch_id: job.batch_id,
             callback_batch_id: job.callback_batch_id,
         },
@@ -493,11 +494,13 @@ async fn enqueue_all_jobs(
     let bulk_rows: Vec<query_builder::jobs::BulkJobRow> = jobs
         .iter()
         .map(|j| {
+            let scheduled_at = j.scheduled_at.unwrap_or(now);
             let fields = EnvelopeFields {
                 class_name: &j.class_name,
                 active_job_id: &j.active_job_id,
                 queue_name: &j.queue_name,
                 priority: j.priority,
+                scheduled_at,
                 batch_id: j.batch_id,
                 callback_batch_id: None,
             };
@@ -507,7 +510,7 @@ async fn enqueue_all_jobs(
                 arguments: Some(job_params(&j.arguments, fields, now)?),
                 priority: j.priority,
                 active_job_id: j.active_job_id.clone(),
-                scheduled_at: Some(j.scheduled_at.unwrap_or(now)),
+                scheduled_at: Some(scheduled_at),
                 concurrency_key: j.concurrency_key.clone(),
                 batch_id: j.batch_id,
             })

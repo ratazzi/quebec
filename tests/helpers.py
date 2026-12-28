@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import re
 import sqlite3
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
+from datetime import datetime
 from typing import TypeVar
 
 import sqlalchemy.exc
@@ -74,6 +76,18 @@ _TRANSIENT_SQLITE_ERRORS = (
     "disk I/O error",
     "database is locked",
 )
+
+
+def assert_job_timestamps(payload: dict, scheduled_at: datetime | str) -> None:
+    """Compare Active Job UTC timestamps at the database's microsecond precision."""
+    for key in ("enqueued_at", "scheduled_at"):
+        assert re.fullmatch(
+            r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{9}Z", payload[key]
+        )
+    # Python 3.9 and 3.10 only parse up to six fractional digits.
+    assert datetime.fromisoformat(
+        payload["scheduled_at"][:26]
+    ) == datetime.fromisoformat(str(scheduled_at)[:26])
 
 
 def get_job_by_active_job_id(session, prefix: str, active_job_id: str) -> dict:

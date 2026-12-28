@@ -1097,7 +1097,7 @@ impl PyQuebec {
             "queue_name": job.queue_name,
             "priority": job.priority,
             "arguments": inner.get("arguments").cloned().unwrap_or(Value::Array(vec![])),
-            "scheduled_at": job.scheduled_at.map(|dt| dt.and_utc().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)),
+            "scheduled_at": job.scheduled_at.map(crate::utils::job_timestamp),
         });
         Ok(crate::utils::build_job_params(overrides).to_string())
     }
