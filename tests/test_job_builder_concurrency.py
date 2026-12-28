@@ -50,7 +50,7 @@ def test_builder_options_stay_out_of_concurrency_key(qc_with_sqlalchemy, db_asse
     assert persisted["queue_name"] == options.get("queue", "default")
     assert persisted["priority"] == options.get("priority", 0)
     payload = json.loads(persisted["arguments"])
-    arguments = payload["arguments"] if bulk else payload["arguments"]["arguments"]
+    arguments = payload["arguments"]
     assert arguments == [
         42, {"_id": "tenant", "_quebec_kwargs": True}
     ]

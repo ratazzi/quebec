@@ -357,13 +357,29 @@ pub fn python_object<'a>(obj: &'a Bound<'a, PyAny>) -> PythonObject<'a> {
     PythonObject(obj)
 }
 
+pub(crate) fn job_timestamp(time: chrono::NaiveDateTime) -> String {
+    time.and_utc()
+        .to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
+/// Stamp each new attempt before insertion. The database assigns its id later.
+pub(crate) fn stamp_job_attempt(
+    params: &mut serde_json::Map<String, Value>,
+    enqueued_at: chrono::NaiveDateTime,
+    scheduled_at: chrono::NaiveDateTime,
+) {
+    params.insert("provider_job_id".into(), Value::Null);
+    params.insert("enqueued_at".into(), job_timestamp(enqueued_at).into());
+    params.insert("scheduled_at".into(), job_timestamp(scheduled_at).into());
+}
+
 /// Build the ActiveJob-compatible job params JSON, merging caller-provided
 /// overrides on top of the default skeleton.
 pub fn build_job_params(overrides: Value) -> Value {
     let mut params = serde_json::json!({
         "job_class": "",
         "job_id": null,
-        "provider_job_id": "",
+        "provider_job_id": null,
         "queue_name": "default",
         "priority": 0,
         "arguments": [],

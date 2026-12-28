@@ -16,6 +16,8 @@ from sqlalchemy import text
 
 import quebec
 
+from .helpers import assert_job_timestamps
+
 
 class RecurringHookJob(quebec.BaseClass):
     calls: list[str] = []
@@ -158,19 +160,20 @@ def test_recurring_enqueue_hooks_see_persisted_active_job_id(
 
     assert qc.run_recurring_now(task_key) is True
 
-    persisted = session.execute(
-        text(f"SELECT active_job_id FROM {prefix}_jobs")
-    ).scalar_one()
-    payload = json.loads(
-        session.execute(text(f"SELECT arguments FROM {prefix}_jobs")).scalar_one()
-    )
+    row = session.execute(
+        text(f"SELECT active_job_id, arguments, scheduled_at FROM {prefix}_jobs")
+    ).one()
+    persisted = row.active_job_id
+    payload = json.loads(row.arguments)
 
     assert RecurringJidHookJob.seen["before"] == persisted
     assert RecurringJidHookJob.seen["around_before"] == persisted
     assert RecurringJidHookJob.seen["around_after"] == persisted
     assert RecurringJidHookJob.seen["after"] == persisted
     assert RecurringJidHookJob.seen["before"] != task_key
-    assert payload["provider_job_id"] == persisted
+    assert payload["job_id"] == persisted
+    assert payload["provider_job_id"] is None
+    assert_job_timestamps(payload, row.scheduled_at)
 
 
 def test_recurring_enqueue_post_hook_runs_after_transaction_commits(

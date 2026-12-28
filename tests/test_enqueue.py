@@ -6,7 +6,7 @@ from datetime import timedelta
 import quebec
 from sqlalchemy import text
 
-from .helpers import get_job_by_active_job_id
+from .helpers import assert_job_timestamps, get_job_by_active_job_id
 
 
 class DefaultQueueJob(quebec.BaseClass):
@@ -83,11 +83,11 @@ def test_perform_later_persists_job_and_ready_execution(
     assert payload["job_class"] == "DefaultQueueJob"
     assert payload["queue_name"] == "default"
     assert payload["priority"] == 0
-    assert payload["arguments"]["arguments"] == [
+    assert payload["arguments"] == [
         "alice",
         {"flag": True, "_quebec_kwargs": True},
     ]
-    assert payload["arguments"]["arguments"][1]["flag"] is True
+    assert payload["arguments"][1]["flag"] is True
     assert db_assert.count_jobs() == 1
     assert db_assert.count_ready_executions() == 1
 
@@ -115,7 +115,7 @@ def test_job_builder_persists_queue_priority_and_schedule(
     assert persisted["scheduled_at"] is not None
     assert payload["queue_name"] == "critical"
     assert payload["priority"] == 2
-    assert payload["arguments"]["arguments"] == [42]
+    assert payload["arguments"] == [42]
     assert db_assert.count_jobs() == 1
     assert db_assert.count_ready_executions() == 0
     assert db_assert.count_scheduled_executions() == 1
@@ -140,7 +140,7 @@ def test_callable_queue_as_uses_filtered_kwargs(qc_with_sqlalchemy, db_assert) -
 
     assert persisted["queue_name"] == "ignored-by-override"
     assert persisted["priority"] == 9
-    assert payload["arguments"]["arguments"] == [
+    assert payload["arguments"] == [
         "eu",
         {"kind": "imports", "_quebec_kwargs": True},
     ]
@@ -416,7 +416,7 @@ def test_perform_later_passes_through_user_underscore_kwargs(
     persisted = get_job_by_active_job_id(session, prefix, enqueued.active_job_id)
     payload = json.loads(persisted["arguments"])
 
-    kwargs_dict = payload["arguments"]["arguments"][1]
+    kwargs_dict = payload["arguments"][1]
     assert kwargs_dict["_meta"] == "m"
     assert kwargs_dict["_id"] == 7
     assert kwargs_dict["normal"] == "n"
@@ -440,7 +440,119 @@ def test_perform_later_reserved_underscore_kwargs_still_stripped(
 
     # _queue was consumed as the queue override...
     assert persisted["queue_name"] == "override-q"
-    kwargs_dict = payload["arguments"]["arguments"][1]
+    kwargs_dict = payload["arguments"][1]
     # ...and stripped from the arguments, while the real kwarg passes through.
     assert "_queue" not in kwargs_dict
     assert kwargs_dict["keep"] == "y"
+
+
+def test_single_and_bulk_enqueue_store_the_same_solid_queue_envelope(
+    qc_with_sqlalchemy,
+) -> None:
+    """Both paths store Active Job's serialized params, one level deep."""
+    qc = qc_with_sqlalchemy["qc"]
+    session = qc_with_sqlalchemy["session"]
+    prefix = qc_with_sqlalchemy["prefix"]
+
+    qc.register_job(BulkJob)
+
+    single = BulkJob.perform_later(qc, 1, source="api")
+    bulk = qc.perform_all_later([BulkJob.build(1, source="api")])[0]
+
+    payloads = {}
+    for job in (single, bulk):
+        persisted = get_job_by_active_job_id(session, prefix, job.active_job_id)
+        payload = json.loads(persisted["arguments"])
+        assert payload["arguments"] == [1, {"source": "api", "_quebec_kwargs": True}]
+        assert payload["job_class"] == "BulkJob"
+        assert payload["job_id"] == job.active_job_id
+        assert payload["provider_job_id"] is None
+        assert payload["queue_name"] == persisted["queue_name"] == "bulk-default"
+        assert payload["priority"] == 0
+        assert payload["executions"] == 0
+        assert payload["exception_executions"] == {}
+        assert_job_timestamps(payload, persisted["scheduled_at"])
+        payloads[job] = payload
+
+    assert set(payloads[single]) == set(payloads[bulk])
+    assert {
+        "job_class",
+        "job_id",
+        "provider_job_id",
+        "queue_name",
+        "priority",
+        "arguments",
+        "executions",
+        "exception_executions",
+        "locale",
+        "timezone",
+        "scheduled_at",
+        "enqueued_at",
+        "continuation",
+        "resumptions",
+    } == set(payloads[single])
+
+
+def test_delayed_job_envelope_matches_scheduled_column(qc_with_sqlalchemy) -> None:
+    qc = qc_with_sqlalchemy["qc"]
+    qc.register_job(BulkJob)
+    delayed = BulkJob.set(wait=600)
+    single = delayed.perform_later(qc, 1)
+    bulk = qc.perform_all_later([delayed.build(2)])[0]
+
+    for job in (single, bulk):
+        row = get_job_by_active_job_id(
+            qc_with_sqlalchemy["session"],
+            qc_with_sqlalchemy["prefix"],
+            job.active_job_id,
+        )
+        payload = json.loads(row["arguments"])
+        assert_job_timestamps(payload, row["scheduled_at"])
+        assert payload["scheduled_at"] > payload["enqueued_at"]
+
+
+def test_float_arguments_round_trip_through_enqueue_and_worker(
+    qc_with_sqlalchemy,
+) -> None:
+    qc = qc_with_sqlalchemy["qc"]
+    received = []
+
+    class FloatJob(quebec.BaseClass):
+        def perform(self, value, *, other):
+            received.append((value, other))
+
+    qc.register_job(FloatJob)
+    value = 0.09274584338014791
+    other = 2.9160461631756104e-13
+    single = FloatJob.perform_later(qc, value, other=other)
+    bulk = qc.perform_all_later([FloatJob.build(value, other=other)])[0]
+
+    for job in (single, bulk):
+        row = get_job_by_active_job_id(
+            qc_with_sqlalchemy["session"],
+            qc_with_sqlalchemy["prefix"],
+            job.active_job_id,
+        )
+        args = json.loads(row["arguments"])["arguments"]
+        assert (args[0], args[1]["other"]) == (value, other)
+        qc.drain_one().perform()
+    assert received == [(value, other)] * 2
+
+
+def test_bulk_enqueue_in_batch_records_batch_id_in_envelope(
+    qc_with_sqlalchemy,
+) -> None:
+    qc = qc_with_sqlalchemy["qc"]
+    session = qc_with_sqlalchemy["session"]
+    prefix = qc_with_sqlalchemy["prefix"]
+
+    qc.register_job(BulkJob)
+
+    with qc.batch() as batch:
+        single = BulkJob.perform_later(qc, 1)
+        bulk = qc.perform_all_later([BulkJob.build(2)])[0]
+
+    for job in (single, bulk):
+        persisted = get_job_by_active_job_id(session, prefix, job.active_job_id)
+        payload = json.loads(persisted["arguments"])
+        assert payload["batch_id"] == persisted["batch_id"] == batch.id

@@ -17,7 +17,7 @@ import quebec
 from quebec.context import current_batch_id
 from sqlalchemy import inspect, text
 
-from .helpers import drop_jobs_batch_id
+from .helpers import assert_job_timestamps, drop_jobs_batch_id
 
 
 class Record(quebec.BaseClass):
@@ -537,7 +537,11 @@ def test_callback_options_are_honoured(env) -> None:
     assert _count(env, "ready_executions") == 1
     assert _count(env, "scheduled_executions") == 1
     now = datetime.now(timezone.utc).replace(tzinfo=None)
-    assert _parse(rows["OnFinish"]["scheduled_at"]) > now + timedelta(minutes=30)
+    scheduled = _parse(rows["OnFinish"]["scheduled_at"])
+    assert scheduled > now + timedelta(minutes=30)
+    payload = json.loads(rows["OnFinish"]["arguments"])
+    assert payload["provider_job_id"] is None
+    assert_job_timestamps(payload, scheduled)
 
 
 def test_batches_unavailable_on_legacy_schema(env) -> None:

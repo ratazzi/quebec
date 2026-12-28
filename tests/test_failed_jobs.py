@@ -11,7 +11,7 @@ from datetime import timedelta
 import quebec
 from sqlalchemy import text
 
-from .helpers import get_job_by_active_job_id
+from .helpers import assert_job_timestamps, get_job_by_active_job_id
 
 
 class TestFailedJobs:
@@ -90,7 +90,8 @@ class TestFailedJobs:
 
         assert len(rows) == 2
         assert rows[0].finished_at is not None
-        assert rows[1].scheduled_at is not None
+        assert_job_timestamps(retried_arguments, rows[1].scheduled_at)
+        assert retried_arguments["provider_job_id"] is None
         assert original_arguments.get("executions", 0) == 0
         assert retried_arguments["executions"] == 1
         assert retried_arguments["exception_executions"]["[ValueError]"] == 1
@@ -120,7 +121,7 @@ class TestJobArguments:
         assert args_json is not None
 
         payload = json.loads(args_json)
-        assert payload["arguments"]["arguments"] == ["arg1", 42, True]
+        assert payload["arguments"] == ["arg1", 42, True]
 
     def test_job_with_kwargs(self, qc_with_sqlalchemy):
         """Job keyword arguments should be properly serialized."""
@@ -143,7 +144,7 @@ class TestJobArguments:
         assert args_json is not None
 
         payload = json.loads(args_json)
-        assert payload["arguments"]["arguments"] == [
+        assert payload["arguments"] == [
             {"name": "test", "value": 123, "_quebec_kwargs": True}
         ]
 
@@ -170,7 +171,7 @@ class TestJobArguments:
         assert args_json is not None
 
         payload = json.loads(args_json)
-        assert payload["arguments"]["arguments"] == [
+        assert payload["arguments"] == [
             {"nested": {"key": "value"}},
             [1, 2, 3],
             {"option": "enabled", "_quebec_kwargs": True},

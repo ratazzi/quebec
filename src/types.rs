@@ -1026,11 +1026,9 @@ impl PyQuebec {
         // once without running enqueue callbacks."
 
         // QUEBEC_FORCE_OVERRIDE_QUEUE — last word, wins over class config
-        // and per-descriptor options. Applied here (after `arguments`
-        // serialization) so the persisted queue_name column and the
-        // ActiveJob returned to Python use the override, while the inner
-        // `arguments` JSON keeps the original queue_name as an audit
-        // trail — matching the single-enqueue path's behaviour.
+        // and per-descriptor options. The queue_name column, the stored
+        // envelope (built at insert from these fields) and the ActiveJob
+        // returned to Python all use the override, like single enqueue.
         let queue_name = self
             .worker
             .ctx
@@ -1099,7 +1097,7 @@ impl PyQuebec {
             "queue_name": job.queue_name,
             "priority": job.priority,
             "arguments": inner.get("arguments").cloned().unwrap_or(Value::Array(vec![])),
-            "scheduled_at": job.scheduled_at.map(|dt| dt.and_utc().to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)),
+            "scheduled_at": job.scheduled_at.map(crate::utils::job_timestamp),
         });
         Ok(crate::utils::build_job_params(overrides).to_string())
     }
@@ -3122,8 +3120,7 @@ impl PyQuebec {
         // QUEBEC_FORCE_OVERRIDE_QUEUE — last word, wins over class queue
         // config and any `.set(queue=...)` call. Applied after every other
         // queue-resolution step so the Python-visible `ActiveJob.queue_name`
-        // stays consistent with the value persisted to the DB. The inner
-        // `arguments` JSON keeps the original queue_name as an audit trail.
+        // stays consistent with the value persisted to the DB.
         if let Some(force_q) = self.worker.ctx.force_override_queue.as_deref() {
             obj.queue_name = force_q.to_string();
             debug!("Job queue forced to '{}' by override", obj.queue_name);
